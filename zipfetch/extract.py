@@ -113,3 +113,13 @@ class Plan:
     @property
     def selected_bytes(self) -> int:
         return sum(e.size for e in self.selected)
+
+
+def free_space(path: str) -> int:
+    probe = os.path.abspath(path)
+    while not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    return shutil.disk_usage(probe).free
