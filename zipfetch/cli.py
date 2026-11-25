@@ -125,3 +125,51 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         progress.warn("zipfetch: interrupted")
         return EXIT_INTERRUPTED
+
+
+def cmd_ls(source, args, progress: Progress) -> int:
+    source.probe()
+    if not source.supports_range:
+        raise SourceError(
+            "this server doesn't support partial (range) downloads, so the list can't be read without "
+            "downloading the whole archive. 'zipfetch get' still works: it streams the archive without saving it."
+        )
+    archive = read_archive(source)
+    entries = [e for e in archive.entries if wanted(e.name, args.include, args.exclude)]
+    files = [e for e in entries if not e.is_dir]
+    out = sys.stdout
+
+    if args.depth > 0:
+        groups: dict[str, list[int]] = {}
+        for e in files:
+            parts = e.name.split("/")
+            key = "/".join(parts[: args.depth]) + ("/" if len(parts) > args.depth else "")
+            group = groups.setdefault(key, [0, 0, 0])
+            group[0] += e.size
+            group[1] += e.comp_size
+            group[2] += 1
+        print(f"{'Unpacked':>10}  {'Packed':>10}  {'Files':>9}  Path", file=out)
+        for key, (size, packed, count) in sorted(groups.items(), key=lambda kv: (-kv[1][0], kv[0])):
+            print(f"{fmt_size(size):>10}  {fmt_size(packed):>10}  {count:>9,}  {key}", file=out)
+    else:
+        print(f"{'Unpacked':>10}  {'Packed':>10}  {'Modified':16}  Name", file=out)
+        for e in entries:
+            stamp = ""
+            mtime = e.mtime()
+            if mtime is not None:
+                try:
+                    stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime))
+                except (OverflowError, OSError, ValueError):
+                    pass
+            sizes = f"{'':>10}  {'':>10}" if e.is_dir else f"{fmt_size(e.size):>10}  {fmt_size(e.comp_size):>10}"
+            problem = e.problem()
+            note = f"   [{problem}]" if problem else ""
+            print(f"{sizes}  {stamp:16}  {e.name}{note}", file=out)
+
+    unpacked = sum(e.size for e in files)
+    packed = sum(e.comp_size for e in files)
+    progress.info(
+        f"{len(files):,} files, {fmt_size(unpacked)} unpacked ({fmt_size(packed)} packed). "
+        f"Archive is {fmt_size(archive.size)}; only its {fmt_size(archive.cd_size)} index was downloaded."
+    )
+    return EXIT_OK
