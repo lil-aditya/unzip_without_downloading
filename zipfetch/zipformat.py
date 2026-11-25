@@ -388,3 +388,47 @@ def make_decompressor(method: int):
     if method == 93 and _zstd is not None:
         return _zstd.ZstdDecompressor()
     raise UnsupportedEntry(f"unsupported compression ({method_name(method)})")
+
+
+DECOMPRESS_ERRORS = (zlib.error, OSError, lzma.LZMAError, EOFError, ValueError)
+
+
+def inflate(entry: Entry, chunks: Iterable) -> Iterator:
+    """Decompress an entry's data, verifying its size and CRC-32 as it goes.
+
+    Raises ZipFormatError at the end if anything doesn't match, so callers that
+    write to a temporary file can throw it away instead of keeping bad data.
+    """
+    decompressor = make_decompressor(entry.method)
+    crc = 0
+    total = 0
+    for chunk in chunks:
+        view = memoryview(chunk)
+        for k in range(0, len(view), PIECE):
+            if decompressor.eof:
+                break  # padding after the end of the compressed stream
+            try:
+                out = decompressor.decompress(view[k : k + PIECE])
+            except DECOMPRESS_ERRORS as exc:
+                raise ZipFormatError(f"compressed data is corrupt ({exc})") from exc
+            if out:
+                total += len(out)
+                if total > entry.size:
+                    raise ZipFormatError(
+                        f"decompresses to more than the {entry.size:,} bytes the archive declares"
+                    )
+                crc = zlib.crc32(out, crc)
+                yield out
+    flush = getattr(decompressor, "flush", None)
+    if flush is not None:
+        out = flush()
+        if out:
+            total += len(out)
+            if total > entry.size:
+                raise ZipFormatError(f"decompresses to more than the {entry.size:,} bytes the archive declares")
+            crc = zlib.crc32(out, crc)
+            yield out
+    if total != entry.size:
+        raise ZipFormatError(f"expected {entry.size:,} bytes but got {total:,} (corrupt data)")
+    if crc != entry.crc:
+        raise ZipFormatError("CRC-32 check failed (the data is corrupt)")
