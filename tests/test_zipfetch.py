@@ -326,3 +326,35 @@ class ZipfetchTests(unittest.TestCase):
         result = self.run_fetch("mixed.zip", dry_run=True)
         self.assertEqual(result.files_written, 0)
         self.assertEqual(self.tree(), {})
+
+    # -- streaming fallback (server without Range support) ------------------------------
+
+    def test_stream_fallback(self) -> None:
+        self.server.behavior.ranges = False
+        result = self.run_fetch("mixed.zip")
+        self.assertEqual(result.mode, "stream")
+        self.assertTrue(result.ok, result)
+        self.assertTree(self.files)
+        self.assertTrue(os.path.isdir(os.path.join(self.out, "emptydir")))
+
+    def test_stream_fallback_with_data_descriptors_and_no_length(self) -> None:
+        self.server.behavior.ranges = False
+        self.server.behavior.content_length = False
+        result = self.run_fetch("descriptor.zip")
+        self.assertTrue(result.ok, result)
+        self.assertTree(self.stream_files)
+
+    def test_stream_fallback_selective_and_resumable(self) -> None:
+        self.server.behavior.ranges = False
+        self.server.behavior.drop_after = len(self.mixed_bytes) - 25_000  # inside many/, before the index
+        self.server.behavior.drops_left = 2  # the probe request uses up one
+        first = self.run_fetch("mixed.zip", exclude=["readme.txt"])
+        self.assertIsNotNone(first.fatal)
+        self.assertGreater(first.files_written, 0)
+
+        self.server.reset()
+        self.server.behavior.ranges = False
+        second = self.run_fetch("mixed.zip", exclude=["readme.txt"])
+        self.assertTrue(second.ok, second)
+        self.assertEqual(second.already_done, first.files_written)
+        self.assertTree({k: v for k, v in self.files.items() if k != "readme.txt"})
