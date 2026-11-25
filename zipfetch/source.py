@@ -166,3 +166,30 @@ class HttpSource:
                 if not _retryable(exc) or attempt > attempts:
                     raise SourceError(f"{describe_error(exc)} ({strip_query(self.url)})") from exc
                 self._pause(attempt, exc)
+
+    # -- public API ---------------------------------------------------------------
+
+    def probe(self) -> None:
+        """Find the file's size and whether the server can send parts of it."""
+        try:
+            response = self._open_with_retries(0, 1, attempts=min(self.retries, 3))
+        except SourceError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, urllib.error.HTTPError) and cause.code == 416:
+                raise SourceError("the server reports an empty file") from cause
+            raise
+        self.probed = True
+        with response:
+            disposition = response.headers.get("Content-Disposition") or ""
+            match = _DISPOSITION_NAME.search(disposition)
+            if match:
+                self.name = urllib.parse.unquote(match.group(1)).strip()
+            if response.status == 206:
+                parsed = _parse_content_range(response.headers.get("Content-Range"))
+                if parsed and parsed[2] is not None:
+                    self.size = parsed[2]
+                    self.supports_range = True
+                    return
+            length = (response.headers.get("Content-Length") or "").strip()
+            self.size = int(length) if length.isdigit() else None
+            self.supports_range = False
