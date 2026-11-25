@@ -85,3 +85,23 @@ def strip_query(url: str) -> str:
 def _name_from_url(url: str) -> str:
     path = urllib.parse.urlsplit(url).path
     return urllib.parse.unquote(path.rstrip("/").rsplit("/", 1)[-1])
+
+
+class _RedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follows redirects but never forwards credentials to a different host.
+
+    Download links often redirect to a signed storage URL (S3, GCS, a CDN). Sending
+    our Authorization header along would leak it, and many of those hosts reject
+    requests that carry two kinds of authentication.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            old_host = urllib.parse.urlsplit(req.full_url).hostname
+            new_host = urllib.parse.urlsplit(newurl).hostname
+            if old_host != new_host:
+                for header in ("Authorization", "Cookie"):
+                    new.headers.pop(header, None)
+                    new.unredirected_hdrs.pop(header, None)
+        return new
