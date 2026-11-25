@@ -331,3 +331,44 @@ def local_header_lengths(header: bytes) -> tuple[int, int]:
         raise ZipFormatError("no local file header where the index says one should be")
     fields = LOCAL.unpack(header)
     return fields[9], fields[10]
+
+
+# -- decompression ------------------------------------------------------------------
+
+
+class _Stored:
+    eof = False
+    unused_data = b""
+
+    def decompress(self, data):
+        return data
+
+
+class _ZipLzma:
+    """ZIP's LZMA flavour: version (2 bytes), properties size (2), properties, raw LZMA1."""
+
+    def __init__(self) -> None:
+        self._d = None
+        self._head = b""
+        self.eof = False
+
+    def decompress(self, data):
+        if self._d is None:
+            self._head += bytes(data)
+            if len(self._head) < 4:
+                return b""
+            props_size = struct.unpack_from("<H", self._head, 2)[0]
+            if len(self._head) < 4 + props_size:
+                return b""
+            props = self._head[4 : 4 + props_size]
+            lzma_filter = lzma._decode_filter_properties(lzma.FILTER_LZMA1, props)  # type: ignore[attr-defined]
+            self._d = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[lzma_filter])
+            data = self._head[4 + props_size :]
+            self._head = b""
+        out = self._d.decompress(data)
+        self.eof = self._d.eof
+        return out
+
+    @property
+    def unused_data(self) -> bytes:
+        return self._d.unused_data if self._d is not None else b""
