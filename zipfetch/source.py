@@ -193,3 +193,71 @@ class HttpSource:
             length = (response.headers.get("Content-Length") or "").strip()
             self.size = int(length) if length.isdigit() else None
             self.supports_range = False
+
+    def iter_range(self, start: int, end: int, chunk: int = CHUNK) -> Iterator[bytes]:
+        """Yield bytes [start, end), reconnecting from the current byte on failure."""
+        pos = start
+        attempt = 0
+        while pos < end:
+            response = None
+            try:
+                response = self._open(pos, end)
+                self._check_partial(response, pos)
+                read = getattr(response, "read1", response.read)
+                while pos < end:
+                    data = read(min(chunk, end - pos))
+                    if not data:
+                        raise ConnectionResetError("connection closed before the range was complete")
+                    if len(data) > end - pos:
+                        data = data[: end - pos]
+                    pos += len(data)
+                    attempt = 0
+                    yield data
+            except Exception as exc:
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
+                if not _retryable(exc):
+                    if isinstance(exc, SourceError):
+                        raise
+                    raise SourceError(f"{describe_error(exc)} ({strip_query(self.url)})") from exc
+                attempt += 1
+                if attempt > self.retries:
+                    raise SourceError(
+                        f"gave up after {self.retries} retries: {describe_error(exc)}"
+                    ) from exc
+                self._pause(attempt, exc)
+            finally:
+                if response is not None:
+                    response.close()
+
+    def read_range(self, start: int, end: int) -> bytes:
+        return b"".join(self.iter_range(start, end))
+
+    def iter_all(self, chunk: int = CHUNK) -> Iterator[bytes]:
+        """Yield the whole file in one request (for servers without Range support)."""
+        response = self._open_with_retries()
+        received = 0
+        with response:
+            read = getattr(response, "read1", response.read)
+            while True:
+                try:
+                    data = read(chunk)
+                except Exception as exc:
+                    raise SourceError(
+                        f"connection dropped ({describe_error(exc)}) and this server cannot resume"
+                    ) from exc
+                if not data:
+                    break
+                received += len(data)
+                yield data
+        if self.size is not None and received < self.size:
+            raise SourceError("connection dropped before the download finished and this server cannot resume")
+
+    def _check_partial(self, response, pos: int) -> None:
+        if response.status != 206:
+            raise RangeNotSupported("the server stopped honouring range requests")
+        parsed = _parse_content_range(response.headers.get("Content-Range"))
+        if parsed is None or parsed[0] != pos:
+            raise SourceError("the server sent a different byte range than requested")
+        if self.size is not None and parsed[2] is not None and parsed[2] != self.size:
+            raise RemoteChanged("the file on the server changed during the download; run again to start over")
