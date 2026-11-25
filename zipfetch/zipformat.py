@@ -54,3 +54,22 @@ LOCAL_HEADER_SIZE = LOCAL.size
 MAX_TAIL = 0xFFFF + _EOCD.size + _EOCD64_LOCATOR.size + _EOCD64.size
 
 PIECE = 64 * 1024  # max compressed bytes fed to a decompressor at once (bounds memory)
+
+METHODS = {
+    0: "stored",
+    1: "shrunk",
+    6: "imploded",
+    8: "deflate",
+    9: "deflate64",
+    12: "bzip2",
+    14: "lzma",
+    93: "zstd",
+    95: "xz",
+    98: "ppmd",
+    99: "aes-encrypted",
+}
+SUPPORTED_METHODS = {0, 8, 12, 14, 95} | ({93} if _zstd else set())
+
+
+def method_name(method: int) -> str:
+    return METHODS.get(method, f"method {method}")
