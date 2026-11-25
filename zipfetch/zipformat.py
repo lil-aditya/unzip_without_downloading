@@ -216,3 +216,110 @@ def _find_eocd(buf: bytes) -> int:
                 fallback = i  # tolerate junk appended after the archive
         i = buf.rfind(EOCD_SIG, 0, i)
     return fallback
+
+
+def read_archive(source) -> Archive:
+    """Download and parse the central directory. `source` must support ranges."""
+    size = source.size
+    if not size:
+        raise ZipFormatError("the server did not report the file's size")
+    if size < _EOCD.size:
+        raise ZipFormatError("the file is too small to be a zip archive")
+
+    tail_start = max(0, size - MAX_TAIL)
+    tail = source.read_range(tail_start, size)
+
+    def read_at(start: int, length: int) -> bytes:
+        if start < 0 or start + length > size:
+            raise ZipFormatError("the archive's index points outside the file (truncated or corrupt)")
+        if start >= tail_start:
+            return tail[start - tail_start : start - tail_start + length]
+        return source.read_range(start, start + length)
+
+    pos = _find_eocd(tail)
+    if pos < 0:
+        raise ZipFormatError("not a zip archive (no end-of-central-directory record)")
+    _, disk, cd_disk, _, count, cd_size, cd_offset, comment_len = _EOCD.unpack_from(tail, pos)
+    comment = tail[pos + _EOCD.size : pos + _EOCD.size + comment_len]
+    cd_end = tail_start + pos
+    zip64 = False
+
+    locator = pos - _EOCD64_LOCATOR.size
+    if locator >= 0 and tail[locator : locator + 4] == EOCD64_LOCATOR_SIG:
+        _, _, record_offset, disks = _EOCD64_LOCATOR.unpack_from(tail, locator)
+        if disks > 1:
+            raise ZipFormatError("multi-part (split/spanned) archives are not supported")
+        # The zip64 record normally sits right before the locator; checking there
+        # first also works when the archive has data prepended to it.
+        record_start = tail_start + locator - _EOCD64.size
+        record = read_at(record_start, _EOCD64.size) if record_start >= 0 else b""
+        if record[:4] != EOCD64_SIG:
+            record_start = record_offset
+            record = read_at(record_start, _EOCD64.size)
+            if record[:4] != EOCD64_SIG:
+                raise ZipFormatError("corrupt zip64 end-of-central-directory record")
+        (_, _, _, _, disk, cd_disk, _, count, cd_size, cd_offset) = _EOCD64.unpack(record)
+        cd_end = record_start
+        zip64 = True
+
+    if disk != 0 or cd_disk != 0:
+        raise ZipFormatError("multi-part (split/spanned) archives are not supported")
+
+    prefix = cd_end - cd_size - cd_offset
+    if prefix < 0:
+        raise ZipFormatError("the archive's index is inconsistent (truncated or corrupt file)")
+    cd_start = cd_offset + prefix
+    cd = read_at(cd_start, cd_size)
+    entries = _parse_central(cd, prefix)
+    if len(entries) < count and count != 0xFFFF:
+        raise ZipFormatError(f"the index lists {len(entries)} entries but should have {count}")
+
+    starts = sorted({e.header_offset for e in entries})
+    for e in entries:
+        k = bisect.bisect_right(starts, e.header_offset)
+        e.end_offset = starts[k] if k < len(starts) else cd_start
+
+    digest = hashlib.sha1(cd + struct.pack("<Q", size)).hexdigest()
+    return Archive(size, entries, cd_start, cd_size, digest, prefix, zip64, comment)
+
+
+def _parse_central(cd: bytes, prefix: int) -> list[Entry]:
+    entries: list[Entry] = []
+    i, n = 0, len(cd)
+    while i < n:
+        if cd[i : i + 4] in TRAILER_SIGS - {CENTRAL_SIG}:
+            break
+        if n - i < _CENTRAL.size or cd[i : i + 4] != CENTRAL_SIG:
+            raise ZipFormatError(f"corrupt central directory at entry {len(entries)}")
+        (_, made_by, _, flags, method, mtime, mdate, crc, csize, usize,
+         name_len, extra_len, comment_len, _, _, ext_attr, offset) = _CENTRAL.unpack_from(cd, i)
+        j = i + _CENTRAL.size
+        raw = cd[j : j + name_len]
+        extra = cd[j + name_len : j + name_len + extra_len]
+        i = j + name_len + extra_len + comment_len
+        if i > n:
+            raise ZipFormatError("the central directory is truncated")
+        utc = None
+        for header_id, data in iter_extra(extra):
+            if header_id == 0x0001:
+                usize, csize, offset = apply_zip64(data, usize, csize, offset)
+            elif header_id == 0x5455 and len(data) >= 5 and data[0] & 1:
+                utc = struct.unpack_from("<l", data, 1)[0]  # extended timestamp, UTC
+        entries.append(
+            Entry(
+                index=len(entries),
+                name=decode_name(raw, flags, extra),
+                method=method,
+                flags=flags,
+                crc=crc,
+                comp_size=csize,
+                size=usize,
+                header_offset=offset + prefix,
+                dos_date=mdate,
+                dos_time=mtime,
+                external_attr=ext_attr,
+                made_by=made_by,
+                utc_mtime=utc,
+            )
+        )
+    return entries
