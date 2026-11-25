@@ -67,3 +67,26 @@ def default_out_dir(archive_name: str) -> str:
         base = stem
     base = _windows_safe(base) if os.name == "nt" else base.replace("/", "_")
     return base if base not in ("", ".", "..") else "download"
+
+
+def long_path(path: str) -> str:
+    """On Windows, opt out of the 260-character path limit for long paths."""
+    if os.name != "nt" or len(path) < 240 or path.startswith("\\\\?\\"):
+        return path
+    path = os.path.abspath(path)
+    if path.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + path[2:]
+    return "\\\\?\\" + path
+
+
+def is_disk_full(exc: BaseException) -> bool:
+    return isinstance(exc, OSError) and (
+        exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) in (39, 112)
+    )
+
+
+def same_size(path: str, size: int) -> bool:
+    try:
+        return os.path.getsize(long_path(path)) == size
+    except OSError:
+        return False
