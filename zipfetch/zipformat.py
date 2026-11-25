@@ -201,3 +201,18 @@ def decode_name(raw: bytes, flags: int, extra: bytes) -> str:
         except UnicodeDecodeError:
             name = raw.decode("cp437")
     return name.replace("\\", "/")
+
+
+def _find_eocd(buf: bytes) -> int:
+    fallback = -1
+    i = buf.rfind(EOCD_SIG)
+    while i >= 0:
+        if i + _EOCD.size <= len(buf):
+            comment_len = struct.unpack_from("<H", buf, i + 20)[0]
+            end = i + _EOCD.size + comment_len
+            if end == len(buf):
+                return i
+            if fallback < 0 and end <= len(buf):
+                fallback = i  # tolerate junk appended after the archive
+        i = buf.rfind(EOCD_SIG, 0, i)
+    return fallback
