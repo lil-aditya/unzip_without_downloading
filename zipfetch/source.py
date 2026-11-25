@@ -308,3 +308,80 @@ def open_source(target: str, **http_options) -> HttpSource | LocalSource:
     if scheme == "file":
         return LocalSource(urllib.request.url2pathname(parts.path))
     return LocalSource(target)
+
+
+class ByteStream:
+    """Sequential reader over an iterator of chunks that tracks its absolute offset."""
+
+    def __init__(self, chunks, start: int = 0, on_bytes: Callable[[int], None] | None = None) -> None:
+        self._it = iter(chunks)
+        self._buf = b""
+        self._off = 0
+        self.pos = start
+        self._on_bytes = on_bytes
+
+    def _fill(self) -> None:
+        try:
+            chunk = next(self._it)
+        except StopIteration:
+            raise EndOfStream from None
+        if self._on_bytes:
+            self._on_bytes(len(chunk))
+        self._buf = chunk
+        self._off = 0
+
+    def _available(self) -> int:
+        return len(self._buf) - self._off
+
+    def read_exact(self, n: int) -> bytes:
+        if self._available() >= n:
+            out = self._buf[self._off : self._off + n]
+            self._off += n
+            self.pos += n
+            return bytes(out)
+        parts = bytearray()
+        while len(parts) < n:
+            if not self._available():
+                self._fill()
+            take = min(n - len(parts), self._available())
+            parts += self._buf[self._off : self._off + take]
+            self._off += take
+            self.pos += take
+        return bytes(parts)
+
+    def read_some(self, limit: int) -> memoryview:
+        """Up to `limit` bytes: whatever is buffered, fetching more only if empty."""
+        if not self._available():
+            self._fill()
+        take = min(limit, self._available())
+        piece = memoryview(self._buf)[self._off : self._off + take]
+        self._off += take
+        self.pos += take
+        return piece
+
+    def unread(self, n: int) -> None:
+        """Give back the last n bytes of the most recent read_some()."""
+        if n > self._off:
+            raise ValueError("cannot unread across chunk boundaries")
+        self._off -= n
+        self.pos -= n
+
+    def iter_exact(self, n: int) -> Iterator[memoryview]:
+        while n > 0:
+            piece = self.read_some(min(n, 1 << 20))
+            n -= len(piece)
+            yield piece
+
+    def skip(self, n: int) -> None:
+        while n > 0:
+            if not self._available():
+                self._fill()
+            take = min(n, self._available())
+            self._off += take
+            self.pos += take
+            n -= take
+
+    def close(self) -> None:
+        close = getattr(self._it, "close", None)
+        if close:
+            close()
