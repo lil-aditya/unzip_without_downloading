@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zipfetch"
+version = "0.1.0"
+description = "Extract zip archives straight from a URL: no double disk space, selective, resumable, parallel."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["zip", "download", "extract", "http", "range", "disk-space", "resume"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Environment :: Console",
+    "Operating System :: OS Independent",
+    "Topic :: System :: Archiving :: Compression",
+    "Topic :: Internet :: WWW/HTTP",
+]
+
+[project.scripts]
+zipfetch = "zipfetch.cli:main"
+
+[tool.setuptools]
+packages = ["zipfetch"]
