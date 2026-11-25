@@ -117,3 +117,40 @@ class Entry:
         if self.made_by >> 8 == 3:  # created on Unix
             return (self.external_attr >> 16) or None
         return None
+
+
+@dataclass
+class Archive:
+    size: int
+    entries: list[Entry]
+    cd_start: int
+    cd_size: int
+    digest: str  # identifies this exact archive (used to resume)
+    prefix: int  # bytes before the zip data (self-extractor stubs etc.)
+    zip64: bool
+    comment: bytes
+
+    @property
+    def files(self) -> list[Entry]:
+        return [e for e in self.entries if not e.is_dir]
+
+
+def dos_to_timestamp(date: int, time_: int) -> float | None:
+    if date == 0:
+        return None
+    try:
+        return time.mktime(
+            (
+                (date >> 9) + 1980,
+                (date >> 5) & 0xF,
+                date & 0x1F,
+                time_ >> 11,
+                (time_ >> 5) & 0x3F,
+                (time_ & 0x1F) * 2,
+                0,
+                0,
+                -1,
+            )
+        )
+    except (OverflowError, ValueError):
+        return None
