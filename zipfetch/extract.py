@@ -183,3 +183,83 @@ def make_plan(archive: Archive, opts: Options, journal_done: set[int]) -> Plan:
     batch_bytes = min(opts.batch_bytes, max(256 * 1024, span // (max(1, opts.jobs) * 4)))
     batches = plan_batches(todo_files, batch_bytes, opts.max_gap)
     return Plan(selected, dest, skipped, todo_files, todo_dirs, already_done, batches)
+
+
+class _Stopped(Exception):
+    pass
+
+
+class RangeExtractor:
+    """Fetches the planned batches with a pool of worker threads."""
+
+    def __init__(self, source, plan: Plan, journal: Journal, progress: Progress, jobs: int) -> None:
+        self.source = source
+        self.plan = plan
+        self.journal = journal
+        self.progress = progress
+        self.jobs = max(1, jobs)
+        self.stop = threading.Event()
+        self.lock = threading.Lock()
+        self.failures: list[Failure] = []
+        self.files_written = 0
+        self.bytes_written = 0
+        self.fatal: str | None = None
+        self.trace: str | None = None
+        self.interrupted = False
+
+    def run(self) -> None:
+        for entry in self.plan.todo_dirs:
+            try:
+                os.makedirs(long_path(self.plan.dest[entry.index]), exist_ok=True)
+            except OSError as exc:
+                self.failures.append(Failure(entry.name, f"could not create folder: {exc.strerror or exc}"))
+
+        work: queue.Queue = queue.Queue()
+        for batch in self.plan.batches:
+            work.put(batch)
+        count = max(1, min(self.jobs, len(self.plan.batches)))
+        threads = [
+            threading.Thread(target=self._worker, args=(work,), name=f"zipfetch-{i}", daemon=True)
+            for i in range(count)
+        ]
+        for thread in threads:
+            thread.start()
+        try:
+            # Short joins keep Ctrl+C responsive (a plain join() can't be interrupted on Windows).
+            while any(t.is_alive() for t in threads):
+                for thread in threads:
+                    thread.join(0.2)
+        except KeyboardInterrupt:
+            self.interrupted = True
+            self.stop.set()
+            deadline = time.monotonic() + 5
+            for thread in threads:
+                thread.join(max(0.0, deadline - time.monotonic()))
+
+    def _set_fatal(self, message: str) -> None:
+        with self.lock:
+            if self.fatal is None:
+                self.fatal = message
+        self.stop.set()
+
+    def _fail(self, entry: Entry, reason: str) -> None:
+        with self.lock:
+            self.failures.append(Failure(entry.name, reason))
+
+    def _worker(self, work: queue.Queue) -> None:
+        while not self.stop.is_set():
+            try:
+                batch = work.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                self._run_batch(batch)
+            except _Stopped:
+                return
+            except (SourceError, DiskFull) as exc:
+                self._set_fatal(str(exc))
+                return
+            except Exception as exc:  # a bug: stop cleanly and keep the traceback for --debug
+                self.trace = traceback.format_exc()
+                self._set_fatal(f"unexpected error: {exc!r}")
+                return
