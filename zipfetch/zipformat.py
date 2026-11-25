@@ -372,3 +372,19 @@ class _ZipLzma:
     @property
     def unused_data(self) -> bytes:
         return self._d.unused_data if self._d is not None else b""
+
+
+def make_decompressor(method: int):
+    if method == 0:
+        return _Stored()
+    if method == 8:
+        return zlib.decompressobj(-15)
+    if method == 12:
+        return bz2.BZ2Decompressor()
+    if method == 14:
+        return _ZipLzma()
+    if method == 95:
+        return lzma.LZMADecompressor(lzma.FORMAT_XZ)
+    if method == 93 and _zstd is not None:
+        return _zstd.ZstdDecompressor()
+    raise UnsupportedEntry(f"unsupported compression ({method_name(method)})")
