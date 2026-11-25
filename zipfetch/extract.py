@@ -1,0 +1,86 @@
+"""Planning and running an extraction straight from a URL.
+
+1. Probe the server: how big is the file, and will it send us parts of it?
+2. Download only the central directory (the zip's index at the end of the file).
+3. Pick the entries to extract and group neighbouring ones into batches, so a
+   folder of 50,000 small images costs a handful of requests, not 50,000.
+4. Several workers fetch batches in parallel. Each one decompresses straight into
+   the destination file, so the archive itself is never written to disk.
+5. Every finished file is recorded in a journal; an interrupted run picks up
+   where it left off.
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import shutil
+import threading
+import time
+import traceback
+from dataclasses import dataclass, field
+
+from .files import (
+    DiskFull,
+    apply_metadata,
+    atomic_write,
+    dest_parts,
+    is_disk_full,
+    long_path,
+    same_size,
+    wanted,
+)
+from .journal import Journal
+from .progress import Progress, fmt_size
+from .source import ByteStream, SourceError, strip_query
+from .zipformat import (
+    LOCAL_HEADER_SIZE,
+    Archive,
+    Entry,
+    ZipFormatError,
+    inflate,
+    local_header_lengths,
+    read_archive,
+)
+
+
+@dataclass
+class Options:
+    out_dir: str
+    include: list[str] = field(default_factory=list)
+    exclude: list[str] = field(default_factory=list)
+    jobs: int = 4
+    strip: int = 0
+    skip_existing: bool = False
+    ignore_space: bool = False
+    dry_run: bool = False
+    batch_bytes: int = 32 * 1024 * 1024  # max bytes per range request
+    max_gap: int = 1024 * 1024  # read through gaps this small rather than open a new request
+
+
+@dataclass
+class Failure:
+    name: str
+    reason: str
+
+
+@dataclass
+class Result:
+    mode: str = "range"
+    out_dir: str = ""
+    archive_size: int | None = None
+    total_files: int = 0  # files this run set out to write
+    files_written: int = 0
+    bytes_written: int = 0
+    bytes_downloaded: int = 0
+    already_done: int = 0
+    failures: list[Failure] = field(default_factory=list)
+    skipped: list[Failure] = field(default_factory=list)
+    interrupted: bool = False
+    fatal: str | None = None
+    trace: str | None = None
+    seconds: float = 0.0
+
+    @property
+    def ok(self) -> bool:
+        return not (self.failures or self.interrupted or self.fatal)
