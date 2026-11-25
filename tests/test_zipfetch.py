@@ -178,3 +178,27 @@ class ZipfetchTests(unittest.TestCase):
     def assertClean(self) -> None:
         leftovers = [n for n in self.tree() if n.rsplit("/", 1)[-1].startswith(".zf-")]
         self.assertEqual(leftovers, [], "temporary .part files were left behind")
+
+    # -- reading the index --------------------------------------------------------------
+
+    def test_index_matches_zipfile(self) -> None:
+        source = LocalSource(os.path.join(self.srv, "mixed.zip"))
+        source.probe()
+        archive = read_archive(source)
+        with zipfile.ZipFile(os.path.join(self.srv, "mixed.zip")) as z:
+            infos = z.infolist()
+        self.assertEqual([e.name for e in archive.entries], [i.filename for i in infos])
+        self.assertEqual([e.crc for e in archive.entries], [i.CRC for i in infos])
+        self.assertEqual([e.size for e in archive.entries], [i.file_size for i in infos])
+        self.assertEqual([e.header_offset for e in archive.entries], [i.header_offset for i in infos])
+
+    def test_zip64_end_record_with_many_entries(self) -> None:
+        path = os.path.join(self.tmp, "manyentries.zip")
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as z:
+            for i in range(70_000):
+                z.writestr(f"n/{i}", b"")
+        source = LocalSource(path)
+        source.probe()
+        archive = read_archive(source)
+        self.assertTrue(archive.zip64)
+        self.assertEqual(len(archive.entries), 70_000)
