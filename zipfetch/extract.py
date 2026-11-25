@@ -332,3 +332,65 @@ def describe_plan(source, archive: Archive, plan: Plan, opts: Options, progress:
     )
     if plan.skipped:
         say(f"  skipping   {len(plan.skipped):,} entries that can't be extracted (listed at the end)")
+
+
+def fetch(source, opts: Options, progress: Progress) -> Result:
+    """Extract (part of) the archive at `source` into opts.out_dir."""
+    if not getattr(source, "probed", False):
+        source.probe()
+    if not source.supports_range:
+        from .stream import stream_extract
+
+        progress.warn("note: this server doesn't support partial (range) downloads.")
+        progress.warn("      Streaming instead: the archive is still never saved, but the whole of it is")
+        progress.warn("      downloaded, and a dropped connection means downloading again (finished files are kept).")
+        return stream_extract(source, opts, progress)
+
+    archive = read_archive(source)
+    out_dir = os.path.abspath(opts.out_dir)
+    journal = Journal(out_dir, archive.digest[:16])
+    plan = make_plan(archive, opts, journal.load())
+    describe_plan(source, archive, plan, opts, progress)
+
+    result = Result(
+        mode="range",
+        out_dir=out_dir,
+        archive_size=archive.size,
+        total_files=len(plan.todo_files),
+        already_done=plan.already_done,
+        skipped=list(plan.skipped),
+    )
+
+    need = plan.write_bytes + 4096 * len(plan.todo_files)  # plus cluster slack per file
+    free = free_space(out_dir)
+    if need > free and not opts.ignore_space and not opts.dry_run:
+        raise NotEnoughSpace(need, free, out_dir)
+    progress.info(f"  free       {fmt_size(free)} at {out_dir}")
+
+    if opts.dry_run:
+        return result
+    if not plan.todo_files and not plan.todo_dirs:
+        journal.discard()
+        return result
+
+    journal.open({"url": strip_query(getattr(source, "url", "")), "size": archive.size})
+    extractor = RangeExtractor(source, plan, journal, progress, opts.jobs)
+    progress.info()
+    progress.start(plan.download_bytes, len(plan.todo_files))
+    try:
+        extractor.run()
+    finally:
+        progress.finish()
+        journal.close()
+
+    result.files_written = extractor.files_written
+    result.bytes_written = extractor.bytes_written
+    result.bytes_downloaded = progress.net
+    result.failures = extractor.failures
+    result.interrupted = extractor.interrupted
+    result.fatal = extractor.fatal
+    result.trace = extractor.trace
+    result.seconds = progress.elapsed()
+    if result.ok:
+        journal.discard()
+    return result
