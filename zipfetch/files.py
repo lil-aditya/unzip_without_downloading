@@ -90,3 +90,40 @@ def same_size(path: str, size: int) -> bool:
         return os.path.getsize(long_path(path)) == size
     except OSError:
         return False
+
+
+def _replace(src: str, dst: str) -> None:
+    # Antivirus scanners briefly lock freshly written files on Windows.
+    for attempt in range(6):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 5:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+def atomic_write(dest: str, tag: int, chunks) -> int:
+    """Write chunks to a temporary file next to dest, then rename it into place.
+
+    A file only ever appears under its real name once it is complete and has
+    passed verification (the chunk iterator raises otherwise).
+    """
+    folder = os.path.dirname(dest)
+    os.makedirs(long_path(folder), exist_ok=True)
+    part = long_path(os.path.join(folder, f".zf-{tag}.part"))
+    written = 0
+    try:
+        with open(part, "wb", buffering=1 << 20) as f:
+            for chunk in chunks:
+                f.write(chunk)
+                written += len(chunk)
+        _replace(part, long_path(dest))
+    except BaseException:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise
+    return written
