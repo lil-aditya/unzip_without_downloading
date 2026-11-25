@@ -87,3 +87,41 @@ def build_parser() -> argparse.ArgumentParser:
     get.add_argument("--dry-run", action="store_true", help="show what would be downloaded and written, then stop")
     get.add_argument("-q", "--quiet", action="store_true", help="print only warnings and errors")
     return parser
+
+
+def _setup_output() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream.isatty():
+                stream.reconfigure(errors="replace")
+            else:  # redirected to a file or pipe: file names may contain any character
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    _setup_output()
+    args = build_parser().parse_args(argv)
+    progress = Progress(quiet=getattr(args, "quiet", False))
+
+    def on_retry(attempt: int, limit: int, reason: str, delay: float) -> None:
+        progress.warn(f"  network hiccup ({reason}); retrying in {delay:.1f}s [{attempt}/{limit}]")
+
+    source = open_source(
+        args.target, headers=dict(args.header), timeout=args.timeout, retries=args.retries, on_retry=on_retry
+    )
+    try:
+        if args.command == "ls":
+            return cmd_ls(source, args, progress)
+        return cmd_get(source, args, progress)
+    except NotEnoughSpace as exc:
+        progress.warn(f"zipfetch: not enough disk space: {exc}")
+        progress.warn("  Free up space, take only part of the archive with -i/-x, or pick another drive with -o.")
+        return EXIT_NO_SPACE
+    except (SourceError, ZipFormatError) as exc:
+        progress.warn(f"zipfetch: error: {exc}")
+        return EXIT_ERROR
+    except KeyboardInterrupt:
+        progress.warn("zipfetch: interrupted")
+        return EXIT_INTERRUPTED
