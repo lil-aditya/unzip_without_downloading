@@ -84,3 +84,32 @@ class Result:
     @property
     def ok(self) -> bool:
         return not (self.failures or self.interrupted or self.fatal)
+
+
+class NotEnoughSpace(Exception):
+    def __init__(self, need: int, free: int, where: str) -> None:
+        super().__init__(f"need {fmt_size(need)} but only {fmt_size(free)} is free at {where}")
+        self.need, self.free, self.where = need, free, where
+
+
+@dataclass
+class Plan:
+    selected: list[Entry]
+    dest: dict[int, str]
+    skipped: list[Failure]
+    todo_files: list[Entry]
+    todo_dirs: list[Entry]
+    already_done: int
+    batches: list[list[Entry]]
+
+    @property
+    def download_bytes(self) -> int:
+        return sum(b[-1].end_offset - b[0].header_offset for b in self.batches)
+
+    @property
+    def write_bytes(self) -> int:
+        return sum(e.size for e in self.todo_files)
+
+    @property
+    def selected_bytes(self) -> int:
+        return sum(e.size for e in self.selected)
