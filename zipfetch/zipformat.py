@@ -154,3 +154,32 @@ def dos_to_timestamp(date: int, time_: int) -> float | None:
         )
     except (OverflowError, ValueError):
         return None
+
+
+def iter_extra(extra: bytes) -> Iterator[tuple[int, bytes]]:
+    i = 0
+    while i + 4 <= len(extra):
+        header_id, length = struct.unpack_from("<HH", extra, i)
+        yield header_id, extra[i + 4 : i + 4 + length]
+        i += 4 + length
+
+
+def apply_zip64(data: bytes, size: int, comp_size: int, offset: int | None):
+    """Replace 0xFFFFFFFF placeholders with the 64-bit values from a zip64 extra field."""
+    k = 0
+
+    def take() -> int:
+        nonlocal k
+        if k + 8 > len(data):
+            raise ZipFormatError("truncated zip64 extra field")
+        value = struct.unpack_from("<Q", data, k)[0]
+        k += 8
+        return value
+
+    if size == 0xFFFFFFFF:
+        size = take()
+    if comp_size == 0xFFFFFFFF:
+        comp_size = take()
+    if offset is not None and offset == 0xFFFFFFFF:
+        offset = take()
+    return size, comp_size, offset
