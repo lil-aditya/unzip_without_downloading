@@ -263,3 +263,49 @@ class RangeExtractor:
                 self.trace = traceback.format_exc()
                 self._set_fatal(f"unexpected error: {exc!r}")
                 return
+
+    def _run_batch(self, batch: list[Entry]) -> None:
+        start, end = batch[0].header_offset, batch[-1].end_offset
+        stream = ByteStream(self.source.iter_range(start, end), start, self.progress.add_net)
+        try:
+            for entry in batch:
+                if self.stop.is_set():
+                    raise _Stopped
+                if entry.header_offset < stream.pos:
+                    self._fail(entry, "overlaps another entry (corrupt or malicious archive)")
+                    continue
+                stream.skip(entry.header_offset - stream.pos)
+                try:
+                    self._extract(entry, stream)
+                except ZipFormatError as exc:
+                    self._fail(entry, str(exc))
+                except OSError as exc:
+                    if is_disk_full(exc):
+                        raise DiskFull(
+                            f"the disk is full (while writing {entry.name}). Free some space and run "
+                            "the same command again: finished files are kept and skipped"
+                        ) from exc
+                    self._fail(entry, f"could not write it: {exc.strerror or exc}")
+        finally:
+            stream.close()
+
+    def _extract(self, entry: Entry, stream: ByteStream) -> None:
+        name_len, extra_len = local_header_lengths(stream.read_exact(LOCAL_HEADER_SIZE))
+        stream.skip(name_len + extra_len)
+        if stream.pos + entry.comp_size > entry.end_offset:
+            raise ZipFormatError("its data overlaps the next entry (corrupt or malicious archive)")
+        dest = self.plan.dest[entry.index]
+        data = self._until_stopped(stream.iter_exact(entry.comp_size))
+        written = atomic_write(dest, entry.index, inflate(entry, data))
+        apply_metadata(dest, entry)
+        self.journal.mark(entry.index)
+        self.progress.file_done()
+        with self.lock:
+            self.files_written += 1
+            self.bytes_written += written
+
+    def _until_stopped(self, chunks):
+        for chunk in chunks:
+            if self.stop.is_set():
+                raise _Stopped
+            yield chunk
