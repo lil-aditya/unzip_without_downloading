@@ -142,3 +142,44 @@ def plan_batches(entries: list[Entry], batch_bytes: int, max_gap: int) -> list[l
     # Biggest first: the long downloads start early, so no worker is left alone at the end.
     batches.sort(key=lambda b: b[-1].end_offset - b[0].header_offset, reverse=True)
     return batches
+
+
+def make_plan(archive: Archive, opts: Options, journal_done: set[int]) -> Plan:
+    out_dir = os.path.abspath(opts.out_dir)
+    selected: list[Entry] = []
+    dest: dict[int, str] = {}
+    skipped: list[Failure] = []
+    for entry in archive.entries:
+        if not wanted(entry.name, opts.include, opts.exclude):
+            continue
+        parts = dest_parts(entry.name, opts.strip)
+        if parts is None:
+            skipped.append(Failure(entry.name, "unsafe path (contains '..'), not extracted"))
+            continue
+        if not parts:
+            continue  # removed entirely by --strip-components
+        problem = entry.problem()
+        if problem:
+            skipped.append(Failure(entry.name, problem))
+            continue
+        selected.append(entry)
+        dest[entry.index] = os.path.join(out_dir, *parts)
+
+    todo_files: list[Entry] = []
+    todo_dirs: list[Entry] = []
+    already_done = 0
+    for entry in selected:
+        if entry.is_dir:
+            todo_dirs.append(entry)
+            continue
+        path = dest[entry.index]
+        if (entry.index in journal_done or opts.skip_existing) and same_size(path, entry.size):
+            already_done += 1
+            continue
+        todo_files.append(entry)
+
+    # Smaller batches for smaller archives, so every worker has something to download.
+    span = sum(e.end_offset - e.header_offset for e in todo_files)
+    batch_bytes = min(opts.batch_bytes, max(256 * 1024, span // (max(1, opts.jobs) * 4)))
+    batches = plan_batches(todo_files, batch_bytes, opts.max_gap)
+    return Plan(selected, dest, skipped, todo_files, todo_dirs, already_done, batches)
