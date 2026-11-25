@@ -298,3 +298,13 @@ class LocalSource:
 
     def iter_all(self, chunk: int = CHUNK) -> Iterator[bytes]:
         return self.iter_range(0, self.size or 0, chunk)
+
+
+def open_source(target: str, **http_options) -> HttpSource | LocalSource:
+    parts = urllib.parse.urlsplit(target)
+    scheme = parts.scheme.lower()
+    if scheme in ("http", "https"):
+        return HttpSource(target, **http_options)
+    if scheme == "file":
+        return LocalSource(urllib.request.url2pathname(parts.path))
+    return LocalSource(target)
