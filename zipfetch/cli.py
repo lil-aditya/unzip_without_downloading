@@ -38,3 +38,52 @@ def _header(text: str) -> tuple[str, str]:
     if not sep or not name.strip():
         raise argparse.ArgumentTypeError(f"expected 'Name: value', got {text!r}")
     return name.strip(), value.strip()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="zipfetch",
+        description="Extract zip archives straight from a URL. The archive is never saved, so you "
+        "only need disk space for the files themselves. Selective, resumable and parallel.",
+        epilog=EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version=f"zipfetch {__version__}")
+
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("target", help="URL (or local path) of a .zip archive")
+    common.add_argument(
+        "-i", "--include", action="append", default=[], metavar="PATTERN",
+        help="only entries matching this glob (repeatable); a folder name selects everything in it",
+    )
+    common.add_argument(
+        "-x", "--exclude", action="append", default=[], metavar="PATTERN",
+        help="leave out entries matching this glob (repeatable)",
+    )
+    common.add_argument(
+        "-H", "--header", action="append", default=[], type=_header, metavar="'NAME: VALUE'",
+        help="extra HTTP header, e.g. for authentication (repeatable)",
+    )
+    common.add_argument("--timeout", type=float, default=30.0, help="seconds before a stalled connection is retried")
+    common.add_argument("--retries", type=int, default=8, help="retries per request on network errors (default 8)")
+    common.add_argument("--debug", action="store_true", help="show a traceback for unexpected errors")
+
+    commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    ls = commands.add_parser(
+        "ls", parents=[common], help="list what's inside a remote archive (downloads only its index)",
+        description="List a remote archive's contents. Only the index at the end of the file is downloaded.",
+    )
+    ls.add_argument("-d", "--depth", type=int, default=0, metavar="N", help="summarise sizes per folder, N levels deep")
+
+    get = commands.add_parser(
+        "get", parents=[common], help="extract a remote archive without saving the archive",
+        description="Extract a remote archive. Only the extracted files take disk space.",
+    )
+    get.add_argument("-o", "--out", metavar="DIR", help="output folder (default: a folder named after the archive)")
+    get.add_argument("-j", "--jobs", type=int, default=4, help="parallel downloads (default 4)")
+    get.add_argument("--strip-components", type=int, default=0, metavar="N", help="drop the first N folders of every path")
+    get.add_argument("-n", "--skip-existing", action="store_true", help="skip files that already exist with the right size")
+    get.add_argument("--ignore-space", action="store_true", help="start even if the free-space check fails")
+    get.add_argument("--dry-run", action="store_true", help="show what would be downloaded and written, then stop")
+    get.add_argument("-q", "--quiet", action="store_true", help="print only warnings and errors")
+    return parser
