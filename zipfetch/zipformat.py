@@ -73,3 +73,47 @@ SUPPORTED_METHODS = {0, 8, 12, 14, 95} | ({93} if _zstd else set())
 
 def method_name(method: int) -> str:
     return METHODS.get(method, f"method {method}")
+
+
+@dataclass(slots=True)
+class Entry:
+    index: int
+    name: str
+    method: int
+    flags: int
+    crc: int
+    comp_size: int
+    size: int
+    header_offset: int  # absolute position of the local header in the file
+    dos_date: int = 0
+    dos_time: int = 0
+    external_attr: int = 0
+    made_by: int = 0
+    utc_mtime: int | None = None
+    end_offset: int = 0  # where the next entry (or the central directory) begins
+
+    @property
+    def is_dir(self) -> bool:
+        return self.name.endswith("/")
+
+    @property
+    def encrypted(self) -> bool:
+        return bool(self.flags & 0x1) or self.method == 99
+
+    def problem(self) -> str | None:
+        """Why this entry can't be extracted, or None if it can."""
+        if self.encrypted:
+            return "encrypted (password-protected)"
+        if not self.is_dir and self.method not in SUPPORTED_METHODS:
+            return f"unsupported compression ({method_name(self.method)})"
+        return None
+
+    def mtime(self) -> float | None:
+        if self.utc_mtime is not None:
+            return float(self.utc_mtime)
+        return dos_to_timestamp(self.dos_date, self.dos_time)
+
+    def unix_mode(self) -> int | None:
+        if self.made_by >> 8 == 3:  # created on Unix
+            return (self.external_attr >> 16) or None
+        return None
