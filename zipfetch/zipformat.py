@@ -323,3 +323,11 @@ def _parse_central(cd: bytes, prefix: int) -> list[Entry]:
             )
         )
     return entries
+
+
+def local_header_lengths(header: bytes) -> tuple[int, int]:
+    """(name length, extra length) from a 30-byte local file header."""
+    if len(header) != LOCAL.size or header[:4] != LOCAL_SIG:
+        raise ZipFormatError("no local file header where the index says one should be")
+    fields = LOCAL.unpack(header)
+    return fields[9], fields[10]
