@@ -358,3 +358,40 @@ class ZipfetchTests(unittest.TestCase):
         self.assertTrue(second.ok, second)
         self.assertEqual(second.already_done, first.files_written)
         self.assertTree({k: v for k, v in self.files.items() if k != "readme.txt"})
+
+    # -- command line -------------------------------------------------------------------
+
+    def run_cli(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), mock.patch("zipfetch.cli._setup_output"):
+            code = cli.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_cli_ls_depth(self) -> None:
+        code, out, err = self.run_cli("ls", self.server.url("mixed.zip"), "--depth", "1")
+        self.assertEqual(code, 0, err)
+        line = next(l for l in out.splitlines() if l.rstrip().endswith("many/"))
+        self.assertIn("300", line)
+        self.assertIn("index was downloaded", err)
+
+    def test_cli_get_and_exit_codes(self) -> None:
+        code, _, err = self.run_cli("get", self.server.url("mixed.zip"), "-o", self.out, "-i", "a", "-q")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sorted(self.tree()), ["a/b/c/random.bin", "a/b/text.log"])
+
+        code, _, err = self.run_cli("get", self.server.url("corrupt.zip"), "-o", self.out + "2", "-q")
+        self.assertEqual(code, 1)
+        self.assertIn("CRC", err)
+
+        with mock.patch("zipfetch.extract.free_space", return_value=10):
+            code, _, err = self.run_cli("get", self.server.url("mixed.zip"), "-o", self.out + "3")
+        self.assertEqual(code, 3)
+        self.assertIn("not enough disk space", err)
+
+        code, _, err = self.run_cli("get", self.server.url("missing.zip"), "-o", self.out + "4")
+        self.assertEqual(code, 2)
+        self.assertIn("404", err)
+
+
+if __name__ == "__main__":
+    unittest.main()
