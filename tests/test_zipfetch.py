@@ -260,3 +260,69 @@ class ZipfetchTests(unittest.TestCase):
         self.assertEqual(again.files_written, 0)
         self.assertEqual(again.already_done, len(self.files))
         self.assertLessEqual(self.server.requests, 2)  # probe + index only
+
+    def test_follows_redirects(self) -> None:
+        result = self.run_fetch("redirect/mixed.zip", include=["readme.txt"])
+        self.assertTrue(result.ok, result)
+        self.assertTree({"readme.txt": self.files["readme.txt"]})
+
+    def test_credentials_not_forwarded_to_another_host(self) -> None:
+        source = HttpSource(
+            self.server.url("redirect-host/mixed.zip"), headers={"Authorization": "Bearer secret"}, retries=1
+        )
+        source.probe()
+        self.assertEqual(self.server.headers_seen[0].get("Authorization"), "Bearer secret")
+        self.assertNotIn("Authorization", self.server.headers_seen[-1])
+        self.assertTrue(source.supports_range)
+
+    def test_archive_with_data_prepended(self) -> None:
+        result = self.run_fetch("prefixed.zip")
+        self.assertTrue(result.ok, result)
+        self.assertTree(self.files)
+
+    def test_zip64_entries(self) -> None:
+        result = self.run_fetch("zip64.zip")
+        self.assertTrue(result.ok, result)
+        self.assertTree(self.small)
+
+    def test_strip_components(self) -> None:
+        result = self.run_fetch("nested.zip", strip=1)
+        self.assertTrue(result.ok, result)
+        self.assertTree(self.small)
+
+    def test_zip_slip_is_blocked(self) -> None:
+        result = self.run_fetch("evil.zip")
+        skipped = sorted(f.name for f in result.skipped)
+        self.assertEqual(skipped, ["../evil.txt", "safe/../../evil2.txt"])
+        self.assertEqual(sorted(self.tree()), ["abs/root.txt", "good.txt"])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "evil.txt")))
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(self.out), "evil2.txt")))
+
+    def test_corrupt_file_is_reported_and_not_kept(self) -> None:
+        result = self.run_fetch("corrupt.zip")
+        self.assertEqual([f.name for f in result.failures], ["a/b/c/random.bin"])
+        self.assertIn("CRC", result.failures[0].reason)
+        expected = {k: v for k, v in self.files.items() if k != "a/b/c/random.bin"}
+        self.assertTree(expected)
+        self.assertClean()
+
+    def test_encrypted_and_unsupported_entries_are_skipped(self) -> None:
+        result = self.run_fetch("locked.zip")
+        reasons = {f.name: f.reason for f in result.skipped}
+        self.assertIn("encrypted", reasons["readme.txt"])
+        self.assertIn("deflate64", reasons["a/b/text.log"])
+        expected = {k: v for k, v in self.files.items() if k not in ("readme.txt", "a/b/text.log")}
+        self.assertTree(expected)
+
+    def test_refuses_to_start_without_enough_space(self) -> None:
+        with mock.patch("zipfetch.extract.free_space", return_value=1024):
+            with self.assertRaises(NotEnoughSpace):
+                self.run_fetch("mixed.zip")
+            self.assertEqual(self.tree(), {})
+            result = self.run_fetch("mixed.zip", ignore_space=True)
+        self.assertTrue(result.ok)
+
+    def test_dry_run_writes_nothing(self) -> None:
+        result = self.run_fetch("mixed.zip", dry_run=True)
+        self.assertEqual(result.files_written, 0)
+        self.assertEqual(self.tree(), {})
