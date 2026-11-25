@@ -105,3 +105,64 @@ class _RedirectHandler(urllib.request.HTTPRedirectHandler):
                     new.headers.pop(header, None)
                     new.unredirected_hdrs.pop(header, None)
         return new
+
+
+class HttpSource:
+    """Random access to a file on an HTTP(S) server, via Range requests."""
+
+    def __init__(
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        timeout: float = 30.0,
+        retries: int = 8,
+        backoff: float = 1.0,
+        on_retry: RetryCallback | None = None,
+    ) -> None:
+        self.url = url
+        self.headers = dict(headers or {})
+        self.timeout = timeout
+        self.retries = retries
+        self.backoff = backoff
+        self.on_retry = on_retry
+        self.size: int | None = None
+        self.supports_range = False
+        self.probed = False
+        self.name = _name_from_url(url)
+        self._opener = urllib.request.build_opener(_RedirectHandler)
+
+    # -- plumbing -----------------------------------------------------------------
+
+    def _open(self, start: int | None = None, end: int | None = None):
+        headers = {"User-Agent": f"zipfetch/{__version__}", "Accept-Encoding": "identity"}
+        headers.update(self.headers)
+        if start is not None:
+            headers["Range"] = f"bytes={start}-" if end is None else f"bytes={start}-{end - 1}"
+        request = urllib.request.Request(self.url, headers=headers)
+        return self._opener.open(request, timeout=self.timeout)
+
+    def _pause(self, attempt: int, exc: BaseException) -> None:
+        delay = None
+        if isinstance(exc, urllib.error.HTTPError) and exc.headers is not None:
+            retry_after = (exc.headers.get("Retry-After") or "").strip()
+            if retry_after.isdigit():
+                delay = min(float(retry_after), 60.0)
+        if delay is None:
+            delay = min(30.0, self.backoff * 2 ** (attempt - 1)) * (0.5 + random.random() / 2)
+        if self.on_retry:
+            self.on_retry(attempt, self.retries, describe_error(exc), delay)
+        time.sleep(delay)
+
+    def _open_with_retries(self, start=None, end=None, attempts=None):
+        attempts = self.retries if attempts is None else attempts
+        attempt = 0
+        while True:
+            try:
+                return self._open(start, end)
+            except Exception as exc:
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
+                attempt += 1
+                if not _retryable(exc) or attempt > attempts:
+                    raise SourceError(f"{describe_error(exc)} ({strip_query(self.url)})") from exc
+                self._pause(attempt, exc)
