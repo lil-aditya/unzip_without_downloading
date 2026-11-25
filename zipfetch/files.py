@@ -127,3 +127,18 @@ def atomic_write(dest: str, tag: int, chunks) -> int:
             pass
         raise
     return written
+
+
+def apply_metadata(path: str, entry: Entry) -> None:
+    mtime = entry.mtime()
+    if mtime is not None:
+        try:
+            os.utime(long_path(path), (mtime, mtime))
+        except (OSError, OverflowError, ValueError):
+            pass
+    mode = entry.unix_mode()
+    if os.name != "nt" and mode:
+        try:
+            os.chmod(path, (mode & 0o777) | 0o600)
+        except OSError:
+            pass
