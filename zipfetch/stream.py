@@ -125,3 +125,107 @@ def _skip_entry(stream: ByteStream, entry: Entry, zip64: bool) -> None:
         )
     for _ in _until_end_of_stream(stream, entry, zip64):
         pass
+
+
+def stream_extract(source, opts: Options, progress: Progress) -> Result:
+    out_dir = os.path.abspath(opts.out_dir)
+    identity = f"{strip_query(getattr(source, 'url', ''))}|{source.size}"
+    journal = Journal(out_dir, "stream-" + hashlib.sha1(identity.encode()).hexdigest()[:16])
+    done = journal.load()
+    result = Result(mode="stream", out_dir=out_dir, archive_size=source.size)
+
+    journal.open({"url": strip_query(getattr(source, "url", "")), "size": source.size})
+    stream = ByteStream(source.iter_all(), 0, progress.add_net)
+    progress.start(source.size, None)
+    index = -1
+    try:
+        while True:
+            try:
+                signature = stream.read_exact(4)
+            except EndOfStream:
+                if index < 0:
+                    raise ZipFormatError("the download is empty") from None
+                break
+            if signature != LOCAL_SIG:
+                if signature in TRAILER_SIGS:
+                    break  # reached the central directory: every file has been seen
+                if index < 0:
+                    raise ZipFormatError(
+                        "this doesn't start like a zip archive (self-extracting archives "
+                        "need a server that supports range requests)"
+                    )
+                raise ZipFormatError(f"unexpected data at byte {stream.pos - 4:,}")
+            index += 1
+            entry, zip64 = _read_local_entry(stream, index, signature)
+            data_start = stream.pos
+
+            path = None
+            if wanted(entry.name, opts.include, opts.exclude):
+                parts = dest_parts(entry.name, opts.strip)
+                problem = entry.problem()
+                if parts is None:
+                    result.skipped.append(Failure(entry.name, "unsafe path (contains '..'), not extracted"))
+                elif parts and problem:
+                    result.skipped.append(Failure(entry.name, problem))
+                elif parts:
+                    path = os.path.join(out_dir, *parts)
+
+            if path is not None and entry.is_dir:
+                os.makedirs(long_path(path), exist_ok=True)
+                path = None
+            elif path is not None and (
+                (index in done and os.path.exists(long_path(path)))
+                or (opts.skip_existing and not entry.flags & 0x08 and same_size(path, entry.size))
+            ):
+                result.already_done += 1
+                path = None
+
+            if path is None:
+                _skip_entry(stream, entry, zip64)
+                continue
+
+            if entry.method == 0 and entry.flags & 0x08:
+                raise _LostSync(
+                    f"{entry.name}: can't find where this entry ends without range support; "
+                    "download the archive normally instead"
+                )
+            result.total_files += 1
+            try:
+                written = atomic_write(path, index, _entry_data(stream, entry, zip64))
+            except ZipFormatError as exc:
+                # Corrupt data mid-way through a descriptor entry raises _LostSync instead,
+                # so here we either know the entry's size or have read it to its end.
+                result.failures.append(Failure(entry.name, str(exc)))
+                if not entry.flags & 0x08:
+                    stream.skip(max(0, data_start + entry.comp_size - stream.pos))
+                continue
+            except OSError as exc:
+                if is_disk_full(exc):
+                    raise DiskFull(
+                        f"the disk is full (while writing {entry.name}). Free some space and run "
+                        "the same command again: finished files are kept and skipped"
+                    ) from exc
+                result.failures.append(Failure(entry.name, f"could not write it: {exc.strerror or exc}"))
+                if entry.flags & 0x08:
+                    raise _LostSync(f"{entry.name}: lost our place in the stream after a write error") from exc
+                stream.skip(max(0, data_start + entry.comp_size - stream.pos))
+                continue
+            apply_metadata(path, entry)
+            journal.mark(index)
+            progress.file_done()
+            result.files_written += 1
+            result.bytes_written += written
+    except KeyboardInterrupt:
+        result.interrupted = True
+    except (SourceError, DiskFull, _LostSync) as exc:
+        result.fatal = str(exc)
+    finally:
+        stream.close()
+        progress.finish()
+        journal.close()
+
+    result.bytes_downloaded = progress.net
+    result.seconds = progress.elapsed()
+    if result.ok:
+        journal.discard()
+    return result
