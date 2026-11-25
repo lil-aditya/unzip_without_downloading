@@ -173,3 +173,68 @@ def cmd_ls(source, args, progress: Progress) -> int:
         f"Archive is {fmt_size(archive.size)}; only its {fmt_size(archive.cd_size)} index was downloaded."
     )
     return EXIT_OK
+
+
+def cmd_get(source, args, progress: Progress) -> int:
+    source.probe()
+    opts = Options(
+        out_dir=args.out or default_out_dir(source.name),
+        include=args.include,
+        exclude=args.exclude,
+        jobs=args.jobs,
+        strip=args.strip_components,
+        skip_existing=args.skip_existing,
+        ignore_space=args.ignore_space,
+        dry_run=args.dry_run,
+    )
+    result = fetch(source, opts, progress)
+    return report(result, opts, progress, args.debug)
+
+
+def _list(progress: Progress, title: str, items) -> None:
+    if not items:
+        return
+    progress.warn(f"{title} ({len(items):,}):")
+    for item in items[:MAX_LISTED]:
+        progress.warn(f"  {item.name}: {item.reason}")
+    if len(items) > MAX_LISTED:
+        progress.warn(f"  ... and {len(items) - MAX_LISTED:,} more")
+
+
+def report(result: Result, opts: Options, progress: Progress, debug: bool = False) -> int:
+    if opts.dry_run:
+        progress.info("Dry run: nothing was downloaded or written.")
+        return EXIT_OK
+
+    _list(progress, "Skipped entries", result.skipped)
+    nothing_attempted = result.total_files == 0 and not (result.failures or result.fatal or result.interrupted)
+    if nothing_attempted and result.mode == "range":
+        if result.already_done:
+            progress.info(f"Nothing to do: all {result.already_done:,} selected files are already in {result.out_dir}")
+        else:
+            progress.info("Nothing to extract.")
+        return EXIT_OK
+
+    speed = result.bytes_downloaded / result.seconds if result.seconds > 0 else 0.0
+    summary = (
+        f"{result.files_written:,} files ({fmt_size(result.bytes_written)}) written to {result.out_dir} "
+        f"in {fmt_duration(result.seconds)}; downloaded {fmt_size(result.bytes_downloaded)} "
+        f"at {fmt_size(speed)}/s"
+    )
+    if result.already_done:
+        summary += f"; {result.already_done:,} were already done"
+    _list(progress, "Failed", result.failures)
+
+    if result.interrupted:
+        progress.warn(f"Stopped. {summary}")
+        progress.warn("Run the same command again to resume: finished files are kept and skipped.")
+        return EXIT_INTERRUPTED
+    if result.fatal:
+        progress.warn(f"zipfetch: stopped: {result.fatal}")
+        if debug and result.trace:
+            progress.warn(result.trace)
+        progress.warn(f"So far: {summary}")
+        progress.warn("Run the same command again to resume: finished files are kept and skipped.")
+        return EXIT_ERROR
+    progress.info(f"Done: {summary}")
+    return EXIT_PARTIAL if result.failures else EXIT_OK
