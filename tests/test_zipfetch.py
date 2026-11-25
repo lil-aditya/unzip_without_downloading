@@ -202,3 +202,61 @@ class ZipfetchTests(unittest.TestCase):
         archive = read_archive(source)
         self.assertTrue(archive.zip64)
         self.assertEqual(len(archive.entries), 70_000)
+
+    # -- range mode ---------------------------------------------------------------------
+
+    def test_full_extract(self) -> None:
+        result = self.run_fetch("mixed.zip")
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.mode, "range")
+        self.assertTree(self.files)
+        self.assertTrue(os.path.isdir(os.path.join(self.out, "emptydir")))
+        self.assertFalse(os.path.exists(os.path.join(self.out, ".zipfetch")), "journal not cleaned up")
+        self.assertClean()
+        mtime = os.path.getmtime(os.path.join(self.out, "readme.txt"))
+        self.assertEqual(__import__("time").localtime(mtime)[:5], DATE[:5])
+
+    def test_selective_download_fetches_only_what_is_needed(self) -> None:
+        result = self.run_fetch("mixed.zip", include=["many"])
+        self.assertTrue(result.ok, result)
+        self.assertTree({k: v for k, v in self.files.items() if k.startswith("many/")})
+        self.assertLess(self.server.bytes_sent, len(self.mixed_bytes) * 0.15)
+
+    def test_include_and_exclude_globs(self) -> None:
+        result = self.run_fetch("mixed.zip", include=["*.txt"], exclude=["many/*"])
+        self.assertTrue(result.ok, result)
+        expected = {k: v for k, v in self.files.items() if k.endswith(".txt") and not k.startswith("many/")}
+        self.assertTree(expected)
+
+    def test_survives_dropped_connections(self) -> None:
+        self.server.behavior.drop_after = 50_000
+        self.server.behavior.drops_left = 6
+        result = self.run_fetch("mixed.zip", batch_bytes=256 * 1024)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(self.server.behavior.drops_left, 0)
+        self.assertTree(self.files)
+
+    def test_resume_after_the_server_goes_away(self) -> None:
+        # probe + index + 3 batches succeed, then every request fails
+        self.server.behavior.fail_after = 5
+        first = self.run_fetch("mixed.zip", jobs=1, batch_bytes=4096, retries=1)
+        self.assertIsNotNone(first.fatal)
+        self.assertGreater(first.files_written, 0)
+        self.assertTrue(os.path.isdir(os.path.join(self.out, ".zipfetch")))
+        self.assertClean()
+
+        self.server.reset()
+        second = self.run_fetch("mixed.zip", jobs=3, batch_bytes=4096)
+        self.assertTrue(second.ok, second)
+        self.assertEqual(second.already_done, first.files_written)
+        self.assertEqual(second.files_written + second.already_done, len(self.files))
+        self.assertTree(self.files)
+        self.assertFalse(os.path.exists(os.path.join(self.out, ".zipfetch")))
+
+    def test_rerun_after_success_is_a_no_op_with_skip_existing(self) -> None:
+        self.assertTrue(self.run_fetch("mixed.zip").ok)
+        self.server.reset()
+        again = self.run_fetch("mixed.zip", skip_existing=True)
+        self.assertEqual(again.files_written, 0)
+        self.assertEqual(again.already_done, len(self.files))
+        self.assertLessEqual(self.server.requests, 2)  # probe + index only
