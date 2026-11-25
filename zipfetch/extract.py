@@ -123,3 +123,22 @@ def free_space(path: str) -> int:
             break
         probe = parent
     return shutil.disk_usage(probe).free
+
+
+def plan_batches(entries: list[Entry], batch_bytes: int, max_gap: int) -> list[list[Entry]]:
+    """Group entries that sit close together in the archive into single range requests."""
+    batches: list[list[Entry]] = []
+    current: list[Entry] = []
+    for entry in sorted(entries, key=lambda e: e.header_offset):
+        if current:
+            gap = entry.header_offset - current[-1].end_offset
+            if 0 <= gap <= max_gap and entry.end_offset - current[0].header_offset <= batch_bytes:
+                current.append(entry)
+                continue
+            batches.append(current)
+        current = [entry]
+    if current:
+        batches.append(current)
+    # Biggest first: the long downloads start early, so no worker is left alone at the end.
+    batches.sort(key=lambda b: b[-1].end_offset - b[0].header_offset, reverse=True)
+    return batches
