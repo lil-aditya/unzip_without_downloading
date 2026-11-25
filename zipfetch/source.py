@@ -261,3 +261,40 @@ class HttpSource:
             raise SourceError("the server sent a different byte range than requested")
         if self.size is not None and parsed[2] is not None and parsed[2] != self.size:
             raise RemoteChanged("the file on the server changed during the download; run again to start over")
+
+
+class LocalSource:
+    """The same interface as HttpSource, for a file on disk."""
+
+    supports_range = True
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.url = path
+        self.name = os.path.basename(path)
+        self.size: int | None = None
+        self.probed = False
+
+    def probe(self) -> None:
+        try:
+            self.size = os.path.getsize(self.path)
+        except OSError as exc:
+            raise SourceError(f"cannot open {self.path}: {exc.strerror or exc}") from exc
+        self.probed = True
+
+    def iter_range(self, start: int, end: int, chunk: int = CHUNK) -> Iterator[bytes]:
+        with open(self.path, "rb") as f:
+            f.seek(start)
+            pos = start
+            while pos < end:
+                data = f.read(min(chunk, end - pos))
+                if not data:
+                    raise SourceError(f"{self.path} is shorter than expected")
+                pos += len(data)
+                yield data
+
+    def read_range(self, start: int, end: int) -> bytes:
+        return b"".join(self.iter_range(start, end))
+
+    def iter_all(self, chunk: int = CHUNK) -> Iterator[bytes]:
+        return self.iter_range(0, self.size or 0, chunk)
