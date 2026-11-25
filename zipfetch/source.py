@@ -1,0 +1,87 @@
+"""Where the archive's bytes come from.
+
+HttpSource reads byte ranges of a URL. When a connection drops mid-transfer it
+reconnects and asks for the rest starting at the exact byte where it stopped, so
+a flaky network costs a few seconds, not the whole download.
+
+LocalSource offers the same interface for a file on disk.
+"""
+
+from __future__ import annotations
+
+import http.client
+import os
+import random
+import re
+import ssl
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Callable, Iterator
+
+from . import __version__
+
+CHUNK = 256 * 1024  # bytes per network read
+
+_RETRY_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+_CONTENT_RANGE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", re.IGNORECASE)
+_DISPOSITION_NAME = re.compile(r"""filename\*?=(?:UTF-8'')?"?([^";]+)"?""", re.IGNORECASE)
+
+
+class SourceError(Exception):
+    """Reading from the archive's location failed for good."""
+
+
+class RangeNotSupported(SourceError):
+    """The server ignores Range requests, so it cannot serve parts of the file."""
+
+
+class RemoteChanged(SourceError):
+    """The file on the server changed while it was being read."""
+
+
+class EndOfStream(Exception):
+    """A ByteStream ran out of data."""
+
+
+RetryCallback = Callable[[int, int, str, float], None]
+
+
+def _parse_content_range(value: str | None) -> tuple[int, int, int | None] | None:
+    match = _CONTENT_RANGE.match(value or "")
+    if not match:
+        return None
+    first, last, total = match.groups()
+    return int(first), int(last), None if total == "*" else int(total)
+
+
+def _retryable(exc: BaseException) -> bool:
+    if isinstance(exc, SourceError):
+        return False
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in _RETRY_STATUS
+    reason = getattr(exc, "reason", None)
+    if isinstance(exc, ssl.SSLCertVerificationError) or isinstance(reason, ssl.SSLCertVerificationError):
+        return False
+    return isinstance(exc, (OSError, http.client.HTTPException))
+
+
+def describe_error(exc: BaseException) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP {exc.code} {exc.reason}"
+    if isinstance(exc, urllib.error.URLError):
+        return f"network error: {exc.reason}"
+    text = str(exc)
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
+def strip_query(url: str) -> str:
+    """The URL without query string or fragment (those often hold expiring tokens)."""
+    parts = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+
+def _name_from_url(url: str) -> str:
+    path = urllib.parse.urlsplit(url).path
+    return urllib.parse.unquote(path.rstrip("/").rsplit("/", 1)[-1])
