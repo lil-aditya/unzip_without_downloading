@@ -309,3 +309,26 @@ class RangeExtractor:
             if self.stop.is_set():
                 raise _Stopped
             yield chunk
+
+
+def describe_plan(source, archive: Archive, plan: Plan, opts: Options, progress: Progress) -> None:
+    say = progress.info
+    files = archive.files
+    say(f"zipfetch  {source.name or 'archive'}  ({fmt_size(archive.size)} on the server)")
+    say(f"  contents   {len(files):,} files, {fmt_size(sum(e.size for e in files))} unpacked")
+    if opts.include or opts.exclude:
+        selected_files = [e for e in plan.selected if not e.is_dir]
+        say(f"  selected   {len(selected_files):,} files, {fmt_size(plan.selected_bytes)} unpacked")
+    if plan.already_done:
+        say(f"  resuming   {plan.already_done:,} files already extracted, {len(plan.todo_files):,} to go")
+    say(
+        f"  transfer   download {fmt_size(plan.download_bytes)} in {len(plan.batches):,} requests,"
+        f" write {fmt_size(plan.write_bytes)}"
+    )
+    browser_way = archive.size + plan.selected_bytes
+    say(
+        f"  disk       download-then-unzip would need {fmt_size(browser_way)};"
+        f" zipfetch needs {fmt_size(plan.write_bytes)} (the archive is never saved)"
+    )
+    if plan.skipped:
+        say(f"  skipping   {len(plan.skipped):,} entries that can't be extracted (listed at the end)")
