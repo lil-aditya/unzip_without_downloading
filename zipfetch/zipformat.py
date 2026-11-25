@@ -183,3 +183,21 @@ def apply_zip64(data: bytes, size: int, comp_size: int, offset: int | None):
     if offset is not None and offset == 0xFFFFFFFF:
         offset = take()
     return size, comp_size, offset
+
+
+def decode_name(raw: bytes, flags: int, extra: bytes) -> str:
+    for header_id, data in iter_extra(extra):
+        # Info-ZIP Unicode Path field: a UTF-8 copy of the name, tied to the raw name by CRC.
+        if header_id == 0x7075 and len(data) >= 5 and data[0] == 1:
+            if struct.unpack_from("<L", data, 1)[0] == zlib.crc32(raw):
+                return data[5:].decode("utf-8", "replace").replace("\\", "/")
+    if flags & 0x800:
+        name = raw.decode("utf-8", "replace")
+    else:
+        # The flag is often missing even when names are UTF-8; fall back to the
+        # spec's code page 437 only when the bytes aren't valid UTF-8.
+        try:
+            name = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            name = raw.decode("cp437")
+    return name.replace("\\", "/")
