@@ -258,3 +258,161 @@ class LinkTests(unittest.TestCase):
         }
         for link, expected in cases.items():
             self.assertEqual(direct_link(link), expected)
+
+
+# -- end-to-end tests against the local server ----------------------------------------
+
+
+class FeatureTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.mkdtemp(prefix="zipfetch-features-")
+        root = cls.srv = os.path.join(cls.tmp, "srv")
+        os.makedirs(root)
+        cls.files = make_files()
+
+        def put(name: str, data: bytes) -> None:
+            with open(os.path.join(root, name), "wb") as f:
+                f.write(data)
+
+        buffer = io.BytesIO()
+        write_zip(buffer, cls.files)
+        cls.mixed = buffer.getvalue()
+        put("mixed.zip", cls.mixed)
+
+        for name in ("pyzipper_aes128.zip", "pyzipper_aes256.zip", "deflate64.zip"):
+            shutil.copy(os.path.join(DATA, name), root)
+
+        cls.secret = {"notes/secret.txt": b"top secret " * 3000, "plan.md": b"# plan\n" * 50, "empty.txt": b""}
+        for scheme in ("zipcrypto", "aes1-128", "aes2-192", "aes2-256"):
+            put(f"{scheme}.zip", encrypted_zip(cls.secret, scheme))
+        tampered = bytearray(encrypted_zip(cls.secret, "aes2-256"))
+        # local header (30) + name + AES extra (11) + salt (16) + password check (2): encrypted bytes start here
+        tampered[30 + len("notes/secret.txt") + 11 + 18 + 2] ^= 0xFF
+        put("tampered.zip", tampered)
+
+        third = len(cls.mixed) // 3
+        for i, piece in enumerate((cls.mixed[:third], cls.mixed[third : 2 * third], cls.mixed[2 * third :]), 1):
+            put(f"pieces.zip.{i:03d}", piece)
+        spanned = make_spanned(cls.mixed, [1_000_000, 2_200_000])
+        for i, piece in enumerate(spanned[:-1], 1):
+            put(f"spanned.z{i:02d}", piece)
+        put("spanned.zip", spanned[-1])
+
+        cls.tar_files = {k: v for k, v in cls.files.items() if not k.startswith("many/")}
+        tar_buffer = io.BytesIO()
+        with tarfile.open(fileobj=tar_buffer, mode="w") as tar:
+            for name, data in cls.tar_files.items():
+                info = tarfile.TarInfo(name)
+                info.size, info.mtime = len(data), 1_700_000_000
+                tar.addfile(info, io.BytesIO(data))
+            link = tarfile.TarInfo("link-to-readme")
+            link.type, link.linkname = tarfile.SYMTYPE, "readme.txt"
+            tar.addfile(link)
+            evil = tarfile.TarInfo("../evil.txt")
+            evil.size = 4
+            tar.addfile(evil, io.BytesIO(b"evil"))
+        cls.tar = tar_buffer.getvalue()
+        put("plain.tar", cls.tar)
+        put("data.tar.gz", gzip.compress(cls.tar))
+        put("data.tar.bz2", bz2.compress(cls.tar))
+        put("data.tar.xz", lzma.compress(cls.tar))
+        put("noext", gzip.compress(cls.tar))  # recognised by content, not by name
+        gz = gzip.compress(cls.tar)
+        put("split.tar.gz.001", gz[: len(gz) // 2])
+        put("split.tar.gz.002", gz[len(gz) // 2 :])
+
+        cls.csv = b"".join(f"{i},{i * 3},row\n".encode() for i in range(200_000))
+        put("table.csv.gz", gzip.compress(cls.csv))
+        put("two.txt.gz", gzip.compress(b"first part\n") + gzip.compress(b"second part\n"))
+        put("cut.csv.gz", gzip.compress(cls.csv)[:-5000])
+        put("page.zip", b"<html><body>Please log in</body></html>")
+
+        cls.server = TestServer(root).start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.stop()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self) -> None:
+        self.server.reset()
+        self.out = tempfile.mkdtemp(prefix="out-", dir=self.tmp)
+
+    def run_fetch(self, name: str, *, retries: int = 4, **options):
+        names = {f.name for f in fields(Options)}
+        opts = Options(out_dir=options.pop("out_dir", self.out), **{k: v for k, v in options.items() if k in names})
+        source = HttpSource(self.server.url(name), retries=retries, backoff=0.01, timeout=10)
+        return fetch(source, opts, Progress(quiet=True))
+
+    def tree(self) -> dict[str, bytes]:
+        found = {}
+        for dirpath, dirnames, filenames in os.walk(self.out):
+            if ".zipfetch" in dirnames:
+                dirnames.remove(".zipfetch")
+            for filename in filenames:
+                full = os.path.join(dirpath, filename)
+                with open(full, "rb") as f:
+                    found[os.path.relpath(full, self.out).replace(os.sep, "/")] = f.read()
+        return found
+
+    def assertTree(self, expected: dict[str, bytes]) -> None:
+        actual = self.tree()
+        self.assertEqual(sorted(actual), sorted(expected))
+        for name, data in expected.items():
+            self.assertTrue(actual[name] == data, f"content differs: {name}")
+
+    # -- Deflate64 and encryption ---------------------------------------------------------
+
+    def test_deflate64_zip(self) -> None:
+        result = self.run_fetch("deflate64.zip")
+        self.assertTrue(result.ok, result)
+        text = b"".join(f"line {i} of a deflate64 test\n".encode() for i in range(1_500))
+        self.assertTree({"zeros.bin": bytes(3_000_000), "text.txt": text})
+
+    def test_encrypted_zips(self) -> None:
+        for scheme in ("zipcrypto", "aes1-128", "aes2-192", "aes2-256"):
+            with self.subTest(scheme=scheme):
+                self.out = tempfile.mkdtemp(prefix="out-", dir=self.tmp)
+                result = self.run_fetch(f"{scheme}.zip", password=PASSWORD.decode())
+                self.assertTrue(result.ok, result)
+                self.assertTree(self.secret)
+
+    def test_zips_made_by_pyzipper(self) -> None:
+        expected = {
+            "hello.txt": b"Hello from an AES-encrypted zip made by pyzipper!\n" * 40,
+            "data/numbers.csv": "".join(f"{i},{i * i}\n" for i in range(300)).encode(),
+            "tiny.txt": b"hi",
+        }
+        for name in ("pyzipper_aes128.zip", "pyzipper_aes256.zip"):
+            with self.subTest(name=name):
+                self.out = tempfile.mkdtemp(prefix="out-", dir=self.tmp)
+                result = self.run_fetch(name, password="s3cret pass")
+                self.assertTrue(result.ok, result)
+                self.assertTree(expected)
+
+    def test_password_problems(self) -> None:
+        result = self.run_fetch("aes2-256.zip")
+        self.assertEqual({f.reason for f in result.skipped}, {"encrypted: needs a password (--password)"})
+        self.assertEqual(self.tree(), {})
+
+        for scheme in ("zipcrypto", "aes2-256"):
+            with self.assertRaises(WrongPassword):
+                self.run_fetch(f"{scheme}.zip", password="nope")
+
+        answers = iter(["wrong", "still wrong", PASSWORD.decode()])
+        result = self.run_fetch("aes1-128.zip", ask_password=lambda: next(answers))
+        self.assertTrue(result.ok, result)
+        self.assertTree(self.secret)
+
+    def test_tampered_aes_data_is_rejected(self) -> None:
+        result = self.run_fetch("tampered.zip", password=PASSWORD.decode())
+        self.assertEqual([f.name for f in result.failures], ["notes/secret.txt"])
+        self.assertNotIn("notes/secret.txt", self.tree())
+
+    def test_encrypted_zip_without_range_support(self) -> None:
+        self.server.behavior.ranges = False
+        result = self.run_fetch("zipcrypto.zip", password=PASSWORD.decode())
+        self.assertEqual(result.mode, "stream")
+        self.assertTrue(result.ok, result)
+        self.assertTree(self.secret)
