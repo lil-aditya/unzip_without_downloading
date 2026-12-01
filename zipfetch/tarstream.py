@@ -74,3 +74,66 @@ def sniff(source):
         if len(head) >= SNIFF_SIZE:
             break
     return detect_kind(head, source.name), head, itertools.chain([head] if head else [], stream)
+
+
+def _decompressor(kind: str):
+    if kind == "gzip":
+        return zlib.decompressobj(31)
+    if kind == "bzip2":
+        return bz2.BZ2Decompressor()
+    if kind == "xz":
+        return lzma.LZMADecompressor()
+    if kind == "zstd" and _zstd is not None:
+        return _zstd.ZstdDecompressor()
+    raise SourceError(f"{kind} compression needs a newer Python (3.14+)")
+
+
+def is_tar(kind: str, head: bytes, name: str) -> bool:
+    lowered = name.lower()
+    if kind == "tar" or lowered.endswith(TAR_SUFFIXES) or ".tar." in lowered:
+        return True
+    try:
+        out = _decompressor(kind).decompress(head)
+    except Exception:
+        return False
+    return out[257:262] == b"ustar"
+
+
+class _ChunkReader(io.RawIOBase):
+    """A readable file object over an iterator of chunks."""
+
+    def __init__(self, chunks) -> None:
+        self._it = iter(chunks)
+        self._buf = b""
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        while not self._buf:
+            try:
+                self._buf = bytes(next(self._it))
+            except StopIteration:
+                return 0
+        n = min(len(buffer), len(self._buf))
+        buffer[:n] = self._buf[:n]
+        self._buf = self._buf[n:]
+        return n
+
+
+def _counted(chunks, on_bytes):
+    for chunk in chunks:
+        on_bytes(len(chunk))
+        yield chunk
+
+
+def _exactly(fileobj, size: int):
+    total = 0
+    while True:
+        block = fileobj.read(1 << 20)
+        if not block:
+            break
+        total += len(block)
+        yield block
+    if total != size:
+        raise ZipFormatError(f"expected {size:,} bytes but the archive ended after {total:,}")
