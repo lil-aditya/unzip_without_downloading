@@ -416,3 +416,27 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(result.mode, "stream")
         self.assertTrue(result.ok, result)
         self.assertTree(self.secret)
+
+    # -- big files ------------------------------------------------------------------------
+
+    def test_big_file_downloads_in_parallel_pieces(self) -> None:
+        result = self.run_fetch("mixed.zip", big_entry=1 << 20, segment=256 * 1024)
+        self.assertTrue(result.ok, result)
+        self.assertTree(self.files)
+        self.assertGreaterEqual(self.server.requests, 12)  # the 3 MB file alone is 12 pieces
+
+    def test_big_stored_file_resumes_mid_file(self) -> None:
+        # probe, file type, index, local header, then two 256 KB pieces; everything after fails
+        self.server.behavior.fail_after = 6
+        first = self.run_fetch("mixed.zip", jobs=1, big_entry=1 << 20, segment=256 * 1024, retries=1)
+        self.assertIsNotNone(first.fatal)
+        folder = os.path.join(self.out, "a", "b", "c")
+        parts = [n for n in os.listdir(folder) if n.endswith(".part")]
+        self.assertEqual(len(parts), 1)
+        self.assertEqual(os.path.getsize(os.path.join(folder, parts[0])), 512 * 1024)
+
+        self.server.reset()
+        second = self.run_fetch("mixed.zip", jobs=1, big_entry=1 << 20, segment=256 * 1024)
+        self.assertTrue(second.ok, second)
+        self.assertTree(self.files)
+        self.assertLess(self.server.bytes_sent, len(self.mixed) - 300_000)  # the first 512 KB weren't fetched again
