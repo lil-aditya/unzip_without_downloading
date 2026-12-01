@@ -7,8 +7,9 @@ import fnmatch
 import os
 import re
 import time
+import zlib
 
-from .zipformat import Entry
+from .zipformat import Entry, ZipFormatError
 
 _ILLEGAL_WIN = re.compile(r'[<>:"|?*\x00-\x1f]')
 _RESERVED_WIN = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
@@ -60,13 +61,37 @@ def dest_parts(name: str, strip: int = 0) -> list[str] | None:
     return parts
 
 
+ARCHIVE_SUFFIXES = (
+    ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".tar",
+    ".zip", ".jar", ".whl", ".apk", ".epub", ".nupkg", ".cbz", ".xpi",
+)
+COMPRESSION_SUFFIXES = (".gz", ".bz2", ".xz", ".zst")
+
+
+def safe_filename(name: str) -> str:
+    name = name.replace("/", "_").replace("\\", "_")
+    name = _windows_safe(name) if os.name == "nt" else name
+    return name if name not in ("", ".", "..") else "download"
+
+
 def default_out_dir(archive_name: str) -> str:
+    """A folder named after the archive, the way "Extract All" does it."""
     base = archive_name or "download"
-    stem, ext = os.path.splitext(base)
-    if ext.lower() in (".zip", ".jar", ".whl", ".apk", ".epub", ".nupkg", ".cbz", ".xpi"):
-        base = stem
-    base = _windows_safe(base) if os.name == "nt" else base.replace("/", "_")
-    return base if base not in ("", ".", "..") else "download"
+    base = re.sub(r"\.(\d{3}|z\d{2,})$", "", base, flags=re.IGNORECASE)  # split-archive piece numbers
+    for suffix in ARCHIVE_SUFFIXES:
+        if base.lower().endswith(suffix) and len(base) > len(suffix):
+            base = base[: -len(suffix)]
+            break
+    return safe_filename(base)
+
+
+def single_file_name(archive_name: str) -> str:
+    """data.csv.gz -> data.csv"""
+    base = re.sub(r"\.\d{3}$", "", archive_name or "")
+    for suffix in COMPRESSION_SUFFIXES:
+        if base.lower().endswith(suffix) and len(base) > len(suffix):
+            return safe_filename(base[: -len(suffix)])
+    return safe_filename(base + ".out" if base else "")
 
 
 def long_path(path: str) -> str:
@@ -104,29 +129,58 @@ def _replace(src: str, dst: str) -> None:
             time.sleep(0.05 * (attempt + 1))
 
 
-def atomic_write(dest: str, tag: int, chunks) -> int:
+def part_path(dest: str, tag) -> str:
+    return os.path.join(os.path.dirname(dest), f".zf-{tag}.part")
+
+
+def atomic_write(dest: str, tag, chunks, *, append: bool = False, keep_partial: bool = False) -> int:
     """Write chunks to a temporary file next to dest, then rename it into place.
 
     A file only ever appears under its real name once it is complete and has
     passed verification (the chunk iterator raises otherwise).
+
+    append: continue a temporary file left by an earlier, interrupted run.
+    keep_partial: if writing stops for any reason except bad data (network
+    failure, Ctrl+C, full disk), keep the temporary file so it can be continued.
     """
     folder = os.path.dirname(dest)
     os.makedirs(long_path(folder), exist_ok=True)
-    part = long_path(os.path.join(folder, f".zf-{tag}.part"))
+    part = long_path(part_path(dest, tag))
     written = 0
     try:
-        with open(part, "wb", buffering=1 << 20) as f:
+        with open(part, "ab" if append else "wb", buffering=1 << 20) as f:
             for chunk in chunks:
                 f.write(chunk)
                 written += len(chunk)
         _replace(part, long_path(dest))
-    except BaseException:
-        try:
-            os.remove(part)
-        except OSError:
-            pass
+    except BaseException as exc:
+        if not keep_partial or isinstance(exc, ZipFormatError):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
         raise
     return written
+
+
+def partial_size(dest: str, tag) -> int:
+    try:
+        return os.path.getsize(long_path(part_path(dest, tag)))
+    except OSError:
+        return 0
+
+
+def partial_crc(dest: str, tag, length: int) -> int:
+    """CRC-32 of the first `length` bytes of a temporary file (to continue verifying it)."""
+    crc = 0
+    with open(long_path(part_path(dest, tag)), "rb") as f:
+        while length > 0:
+            block = f.read(min(length, 1 << 20))
+            if not block:
+                raise OSError("the partly downloaded file got shorter")
+            crc = zlib.crc32(block, crc)
+            length -= len(block)
+    return crc
 
 
 def apply_metadata(path: str, entry: Entry) -> None:
