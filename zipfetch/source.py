@@ -9,11 +9,14 @@ LocalSource offers the same interface for a file on disk.
 
 from __future__ import annotations
 
+import collections
+import concurrent.futures
 import http.client
 import os
 import random
 import re
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -21,6 +24,7 @@ import urllib.request
 from typing import Callable, Iterator
 
 from . import __version__
+from .links import direct_link
 
 CHUNK = 256 * 1024  # bytes per network read
 
@@ -41,8 +45,16 @@ class RemoteChanged(SourceError):
     """The file on the server changed while it was being read."""
 
 
+class NotFound(SourceError):
+    """The file doesn't exist (HTTP 404/410, or a missing local file)."""
+
+
 class EndOfStream(Exception):
     """A ByteStream ran out of data."""
+
+
+class Cancelled(Exception):
+    """The run is stopping (Ctrl+C, or another worker hit a fatal error)."""
 
 
 RetryCallback = Callable[[int, int, str, float], None]
@@ -119,7 +131,8 @@ class HttpSource:
         backoff: float = 1.0,
         on_retry: RetryCallback | None = None,
     ) -> None:
-        self.url = url
+        self.original_url = url
+        self.url = direct_link(url)
         self.headers = dict(headers or {})
         self.timeout = timeout
         self.retries = retries
@@ -128,8 +141,16 @@ class HttpSource:
         self.size: int | None = None
         self.supports_range = False
         self.probed = False
-        self.name = _name_from_url(url)
+        self.path_name = _name_from_url(self.url)  # last part of the URL path (used to find split parts)
+        self.name = self.path_name  # display name; the server may suggest a better one
         self._opener = urllib.request.build_opener(_RedirectHandler)
+
+    def sibling(self, filename: str) -> "HttpSource":
+        """The same kind of source for another file in the same folder (for split archives)."""
+        parts = urllib.parse.urlsplit(self.url)
+        folder = parts.path.rsplit("/", 1)[0]
+        url = urllib.parse.urlunsplit(parts._replace(path=f"{folder}/{urllib.parse.quote(filename)}"))
+        return HttpSource(url, self.headers, self.timeout, self.retries, self.backoff, self.on_retry)
 
     # -- plumbing -----------------------------------------------------------------
 
@@ -177,9 +198,17 @@ class HttpSource:
             cause = exc.__cause__
             if isinstance(cause, urllib.error.HTTPError) and cause.code == 416:
                 raise SourceError("the server reports an empty file") from cause
+            if isinstance(cause, urllib.error.HTTPError) and cause.code in (404, 410):
+                raise NotFound(str(exc)) from cause
             raise
         self.probed = True
         with response:
+            content_type = (response.headers.get("Content-Type") or "").lower()
+            if content_type.startswith(("text/html", "application/xhtml")):
+                raise SourceError(
+                    "the link opened a web page, not a file. Use a direct download link "
+                    "(for example, right-click the site's download button and copy the link)"
+                )
             disposition = response.headers.get("Content-Disposition") or ""
             match = _DISPOSITION_NAME.search(disposition)
             if match:
@@ -271,13 +300,18 @@ class LocalSource:
     def __init__(self, path: str) -> None:
         self.path = path
         self.url = path
-        self.name = os.path.basename(path)
+        self.name = self.path_name = os.path.basename(path)
         self.size: int | None = None
         self.probed = False
+
+    def sibling(self, filename: str) -> "LocalSource":
+        return LocalSource(os.path.join(os.path.dirname(self.path), filename))
 
     def probe(self) -> None:
         try:
             self.size = os.path.getsize(self.path)
+        except FileNotFoundError as exc:
+            raise NotFound(f"{self.path} does not exist") from exc
         except OSError as exc:
             raise SourceError(f"cannot open {self.path}: {exc.strerror or exc}") from exc
         self.probed = True
@@ -308,6 +342,91 @@ def open_source(target: str, **http_options) -> HttpSource | LocalSource:
     if scheme == "file":
         return LocalSource(urllib.request.url2pathname(parts.path))
     return LocalSource(target)
+
+
+def acquire(slots: threading.Semaphore | None, stop: threading.Event | None) -> None:
+    """Wait for a free connection slot, giving up if the run is stopping."""
+    if slots is None:
+        return
+    while not slots.acquire(timeout=0.25):
+        if stop is not None and stop.is_set():
+            raise Cancelled
+
+
+class ParallelRange:
+    """Downloads bytes [start, end) as several concurrent range requests, yielding them in order.
+
+    One connection is often throttled to a fraction of the line speed, so a big
+    file downloads much faster in several pieces at once. At most `parallel`
+    pieces are downloading or waiting to be used, which bounds memory use to about
+    parallel * segment bytes.
+    """
+
+    def __init__(
+        self,
+        source,
+        start: int,
+        end: int,
+        *,
+        segment: int = 4 * 1024 * 1024,
+        parallel: int = 4,
+        on_bytes: Callable[[int], None] | None = None,
+        stop: threading.Event | None = None,
+        slots: threading.Semaphore | None = None,
+    ) -> None:
+        self.source = source
+        self.start, self.end = start, end
+        self.segment = segment
+        self.parallel = max(1, parallel)
+        self.on_bytes = on_bytes
+        self.stop = stop
+        self.slots = slots
+
+    def __iter__(self) -> Iterator[bytes]:
+        if self.start >= self.end:
+            return
+        bounds = [(s, min(s + self.segment, self.end)) for s in range(self.start, self.end, self.segment)]
+        cancel = threading.Event()
+        pool = concurrent.futures.ThreadPoolExecutor(self.parallel, thread_name_prefix="zipfetch-piece")
+        pending: collections.deque = collections.deque()
+        submitted = 0
+        try:
+            while submitted < len(bounds) and len(pending) < self.parallel:
+                pending.append(pool.submit(self._fetch, *bounds[submitted], cancel))
+                submitted += 1
+            while pending:
+                future = pending.popleft()
+                while True:
+                    try:
+                        data = future.result(timeout=0.25)
+                        break
+                    except concurrent.futures.TimeoutError:
+                        if self.stop is not None and self.stop.is_set():
+                            raise Cancelled from None
+                if submitted < len(bounds):
+                    pending.append(pool.submit(self._fetch, *bounds[submitted], cancel))
+                    submitted += 1
+                yield data
+        finally:
+            cancel.set()
+            pool.shutdown(wait=True, cancel_futures=True)
+
+    def _fetch(self, start: int, end: int, cancel: threading.Event) -> bytes:
+        acquire(self.slots, cancel)
+        chunks = self.source.iter_range(start, end)
+        try:
+            parts = []
+            for chunk in chunks:
+                if cancel.is_set():
+                    raise Cancelled
+                if self.on_bytes:
+                    self.on_bytes(len(chunk))
+                parts.append(chunk)
+            return b"".join(parts)
+        finally:
+            chunks.close()
+            if self.slots is not None:
+                self.slots.release()
 
 
 class ByteStream:
