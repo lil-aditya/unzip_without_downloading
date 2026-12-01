@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import getpass
+import json
+import os
 import sys
 import time
 
 from . import __version__
-from .extract import NotEnoughSpace, Options, Result, fetch
-from .files import default_out_dir, wanted
+from .crypto import WrongPassword
+from .extract import fetch
+from .files import wanted
+from .model import NotEnoughSpace, Options, Result
+from .multipart import expand, load_zip
 from .progress import Progress, fmt_duration, fmt_size
 from .source import SourceError, open_source
-from .zipformat import ZipFormatError, read_archive
+from .tarstream import sniff
+from .zipformat import ZipFormatError, method_name
 
 EXIT_OK = 0
 EXIT_PARTIAL = 1  # finished, but some files failed
@@ -26,6 +33,11 @@ examples:
   zipfetch get https://example.com/dataset.zip -i train -o D:\data
   zipfetch get URL -i "*.csv" -x "*/backup/*"                 only some files
   zipfetch get URL -H "Authorization: Bearer TOKEN"           private downloads
+  zipfetch get URL -p                                         password-protected zip (asks)
+  zipfetch get https://example.com/data.zip.001              split archives: any one part
+
+Also works with .tar.gz / .tar.bz2 / .tar.xz / .tar and single .gz/.bz2/.xz files,
+and with Google Drive, Dropbox and GitHub share links.
 
 Interrupted? Run the same command again: finished files are kept and skipped.
 """
@@ -67,6 +79,11 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--timeout", type=float, default=30.0, help="seconds before a stalled connection is retried")
     common.add_argument("--retries", type=int, default=8, help="retries per request on network errors (default 8)")
     common.add_argument("--debug", action="store_true", help="show a traceback for unexpected errors")
+    common.add_argument(
+        "-p", "--password", nargs="?", const="", default=None, metavar="PASSWORD",
+        help="password for encrypted zips; give -p alone to be asked (safer than typing it in the "
+        "command, which shells keep in their history). The ZIPFETCH_PASSWORD variable also works",
+    )
 
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     ls = commands.add_parser(
@@ -74,6 +91,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="List a remote archive's contents. Only the index at the end of the file is downloaded.",
     )
     ls.add_argument("-d", "--depth", type=int, default=0, metavar="N", help="summarise sizes per folder, N levels deep")
+    ls.add_argument("--json", action="store_true", help="print the listing as JSON")
 
     get = commands.add_parser(
         "get", parents=[common], help="extract a remote archive without saving the archive",
@@ -119,6 +137,9 @@ def main(argv: list[str] | None = None) -> int:
         progress.warn(f"zipfetch: not enough disk space: {exc}")
         progress.warn("  Free up space, take only part of the archive with -i/-x, or pick another drive with -o.")
         return EXIT_NO_SPACE
+    except WrongPassword:
+        progress.warn("zipfetch: wrong password")
+        return EXIT_ERROR
     except (SourceError, ZipFormatError) as exc:
         progress.warn(f"zipfetch: error: {exc}")
         return EXIT_ERROR
@@ -127,17 +148,66 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_INTERRUPTED
 
 
+def _password(args) -> tuple[str | None, object]:
+    """The password given up front, and a function that asks for one (or None)."""
+    def ask() -> str | None:
+        if not sys.stdin.isatty():
+            return None
+        return getpass.getpass("Password: ")
+
+    if args.password:  # given on the command line
+        return args.password, None
+    if os.environ.get("ZIPFETCH_PASSWORD"):
+        return os.environ["ZIPFETCH_PASSWORD"], None
+    if args.password == "":  # -p with no value: ask now if needed, and again if wrong
+        return None, ask
+    return None, ask if sys.stdin.isatty() else None
+
+
+def _entry_json(e) -> dict:
+    mtime = e.mtime()
+    return {
+        "name": e.name,
+        "is_dir": e.is_dir,
+        "size": e.size,
+        "packed": e.comp_size,
+        "modified": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(mtime)) if mtime else None,
+        "compression": method_name(e.method),
+        "encryption": e.encryption(),
+        "problem": e.problem(have_password=True),
+    }
+
+
 def cmd_ls(source, args, progress: Progress) -> int:
     source.probe()
+    source = expand(source)
     if not source.supports_range:
         raise SourceError(
             "this server doesn't support partial (range) downloads, so the list can't be read without "
             "downloading the whole archive. 'zipfetch get' still works: it streams the archive without saving it."
         )
-    archive = read_archive(source)
+    kind, _, _ = sniff(source)
+    if kind != "zip":
+        raise SourceError(
+            f"this is a {kind} file. Unlike zips, tar and compressed files have no index, so listing them "
+            "means downloading everything. 'zipfetch get' extracts them without saving the archive."
+        )
+    source, archive = load_zip(source)
     entries = [e for e in archive.entries if wanted(e.name, args.include, args.exclude)]
     files = [e for e in entries if not e.is_dir]
     out = sys.stdout
+
+    if args.json:
+        summary = {
+            "name": source.name,
+            "size": archive.size,
+            "files": len(files),
+            "unpacked": sum(e.size for e in files),
+            "parts": len(getattr(source, "parts", [])) or 1,
+        }
+        json.dump({"archive": summary, "entries": [_entry_json(e) for e in entries]}, out, indent=2, ensure_ascii=False)
+        out.write("\n")
+        return EXIT_OK
 
     if args.depth > 0:
         groups: dict[str, list[int]] = {}
@@ -162,8 +232,10 @@ def cmd_ls(source, args, progress: Progress) -> int:
                 except (OverflowError, OSError, ValueError):
                     pass
             sizes = f"{'':>10}  {'':>10}" if e.is_dir else f"{fmt_size(e.size):>10}  {fmt_size(e.comp_size):>10}"
-            problem = e.problem()
-            note = f"   [{problem}]" if problem else ""
+            problem = e.problem(have_password=True)
+            encryption = e.encryption()
+            notes = [n for n in (f"encrypted, {encryption}" if encryption else None, problem) if n]
+            note = f"   [{'; '.join(notes)}]" if notes else ""
             print(f"{sizes}  {stamp:16}  {e.name}{note}", file=out)
 
     unpacked = sum(e.size for e in files)
@@ -176,9 +248,9 @@ def cmd_ls(source, args, progress: Progress) -> int:
 
 
 def cmd_get(source, args, progress: Progress) -> int:
-    source.probe()
+    password, ask = _password(args)
     opts = Options(
-        out_dir=args.out or default_out_dir(source.name),
+        out_dir=args.out,
         include=args.include,
         exclude=args.exclude,
         jobs=args.jobs,
@@ -186,6 +258,8 @@ def cmd_get(source, args, progress: Progress) -> int:
         skip_existing=args.skip_existing,
         ignore_space=args.ignore_space,
         dry_run=args.dry_run,
+        password=password,
+        ask_password=ask,
     )
     result = fetch(source, opts, progress)
     return report(result, opts, progress, args.debug)
@@ -208,7 +282,7 @@ def report(result: Result, opts: Options, progress: Progress, debug: bool = Fals
 
     _list(progress, "Skipped entries", result.skipped)
     nothing_attempted = result.total_files == 0 and not (result.failures or result.fatal or result.interrupted)
-    if nothing_attempted and result.mode == "range":
+    if nothing_attempted:
         if result.already_done:
             progress.info(f"Nothing to do: all {result.already_done:,} selected files are already in {result.out_dir}")
         else:
