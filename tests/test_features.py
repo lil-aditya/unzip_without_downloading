@@ -520,3 +520,48 @@ class FeatureTests(unittest.TestCase):
         result = self.run_fetch("cut.csv.gz")
         self.assertIsNotNone(result.fatal)
         self.assertEqual(self.tree(), {})
+
+    # -- links and listings ---------------------------------------------------------------
+
+    def test_web_page_instead_of_file(self) -> None:
+        self.server.behavior.content_type = "text/html; charset=utf-8"
+        with self.assertRaises(SourceError) as caught:
+            self.run_fetch("page.zip")
+        self.assertIn("web page", str(caught.exception))
+
+    def run_cli(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), mock.patch("zipfetch.cli._setup_output"):
+            code = cli.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_ls_json_and_split_listing(self) -> None:
+        code, out, err = self.run_cli("ls", self.server.url("spanned.z01"), "--json")
+        self.assertEqual(code, 0, err)
+        listing = json.loads(out)
+        self.assertEqual(listing["archive"]["parts"], 3)
+        self.assertEqual(listing["archive"]["files"], len(self.files))
+        names = {e["name"] for e in listing["entries"]}
+        self.assertTrue(set(self.files) <= names)
+
+        code, out, err = self.run_cli("ls", self.server.url("aes2-256.zip"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("encrypted, AES-256", out)
+
+        code, _, err = self.run_cli("ls", self.server.url("data.tar.gz"))
+        self.assertEqual(code, 2)
+        self.assertIn("no index", err)
+
+    def test_cli_password_option(self) -> None:
+        code, _, err = self.run_cli("get", self.server.url("aes2-256.zip"), "-o", self.out, "-q",
+                                    "--password", PASSWORD.decode())
+        self.assertEqual(code, 0, err)
+        self.assertTree(self.secret)
+        code, _, err = self.run_cli("get", self.server.url("aes2-256.zip"), "-o", self.out + "x", "-q",
+                                    "--password", "nope")
+        self.assertEqual(code, 2)
+        self.assertIn("wrong password", err)
+
+
+if __name__ == "__main__":
+    unittest.main()
