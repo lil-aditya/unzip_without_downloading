@@ -247,3 +247,104 @@ class DeflateDecompressor:
         whole = self._bitbuf >> drop
         self.unused_data = whole.to_bytes((self._bitcnt - drop) // 8, "little") + bytes(self._in[self._pos :])
         self._in, self._pos, self._bitbuf, self._bitcnt = b"", 0, 0, 0
+
+    def _coded_block(self) -> bool:
+        """Decode literals and matches until the block ends or the input runs out."""
+        data = self._in
+        n = len(data)
+        pos, buf, cnt = self._pos, self._bitbuf, self._bitcnt
+        history = self._history
+        literals, literal_max = self._literals
+        distances, distance_max = self._distances
+        literal_mask = (1 << literal_max) - 1
+        distance_mask = (1 << distance_max) - 1
+        deflate64 = self._deflate64
+        distance_codes = 32 if deflate64 else 30
+
+        while True:
+            saved_pos, saved_buf, saved_cnt = pos, buf, cnt
+
+            while cnt < literal_max and pos < n:
+                buf |= data[pos] << cnt
+                pos += 1
+                cnt += 8
+            entry = literals[buf & literal_mask]
+            length_bits = entry & 15
+            if length_bits == 0 or length_bits > cnt:
+                if cnt >= literal_max:
+                    raise DeflateError("invalid literal/length code")
+                break
+            buf >>= length_bits
+            cnt -= length_bits
+            symbol = entry >> 4
+
+            if symbol < 256:
+                history.append(symbol)
+                continue
+            if symbol == 256:
+                self._pos, self._bitbuf, self._bitcnt = pos, buf, cnt
+                self._end_block()
+                return True
+
+            symbol -= 257
+            if symbol > 28:
+                raise DeflateError("invalid length code")
+            if symbol == 28:
+                base, extra = (3, 16) if deflate64 else (258, 0)
+            else:
+                base, extra = _LEN_BASE[symbol], _LEN_EXTRA[symbol]
+            if extra:
+                while cnt < extra and pos < n:
+                    buf |= data[pos] << cnt
+                    pos += 1
+                    cnt += 8
+                if cnt < extra:
+                    break
+                length = base + (buf & ((1 << extra) - 1))
+                buf >>= extra
+                cnt -= extra
+            else:
+                length = base
+
+            while cnt < distance_max and pos < n:
+                buf |= data[pos] << cnt
+                pos += 1
+                cnt += 8
+            entry = distances[buf & distance_mask]
+            length_bits = entry & 15
+            if length_bits == 0 or length_bits > cnt:
+                if cnt >= distance_max:
+                    raise DeflateError("invalid distance code")
+                break
+            buf >>= length_bits
+            cnt -= length_bits
+            symbol = entry >> 4
+            if symbol >= distance_codes:
+                raise DeflateError("invalid distance code")
+            extra = _DIST_EXTRA[symbol]
+            if extra:
+                while cnt < extra and pos < n:
+                    buf |= data[pos] << cnt
+                    pos += 1
+                    cnt += 8
+                if cnt < extra:
+                    break
+                distance = _DIST_BASE[symbol] + (buf & ((1 << extra) - 1))
+                buf >>= extra
+                cnt -= extra
+            else:
+                distance = _DIST_BASE[symbol]
+
+            if distance > len(history):
+                raise DeflateError("match refers to data before the start of the stream")
+            start = len(history) - distance
+            if length <= distance:
+                history += history[start : start + length]
+            else:  # overlapping match: the last `distance` bytes repeat
+                pattern = history[start:]
+                repeats, rest = divmod(length, distance)
+                history += pattern * repeats + pattern[:rest]
+
+        # The input ran out in the middle of a code: roll back to where it started.
+        self._pos, self._bitbuf, self._bitcnt = saved_pos, saved_buf, saved_cnt
+        return False
