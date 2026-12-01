@@ -170,3 +170,91 @@ def hand_made_deflate64(tokens) -> bytes:
         w.bits(distance - dist_base[code], dist_extra[code])
     w.literal(256)
     return w.to_bytes()
+
+
+# -- unit tests -----------------------------------------------------------------------
+
+
+class Deflate64Tests(unittest.TestCase):
+    def decode(self, data: bytes, deflate64: bool, piece: int) -> tuple[bytes, bytes]:
+        d = DeflateDecompressor(deflate64=deflate64)
+        out = b"".join(d.decompress(data[i : i + piece]) for i in range(0, len(data), piece))
+        self.assertTrue(d.eof)
+        return out, d.unused_data
+
+    def test_plain_deflate_matches_zlib(self) -> None:
+        rnd = random.Random(3)
+        samples = [b"", b"a", rnd.randbytes(100_000), bytes(300_000),
+                   b"".join(f"{i},{i % 7}\n".encode() for i in range(30_000))]
+        for data in samples:
+            for level in (0, 1, 9):
+                c = zlib.compressobj(level, zlib.DEFLATED, -15)
+                stream = c.compress(data) + c.flush() + b"after"
+                for piece in (1, 777, 1 << 20):
+                    with self.subTest(size=len(data), level=level, piece=piece):
+                        out, rest = self.decode(stream, False, piece)
+                        self.assertTrue(out == data)
+                        self.assertEqual(rest, b"after")
+
+    def test_deflate64_only_codes(self) -> None:
+        rnd = random.Random(4)
+        head = list(rnd.randbytes(64_000))
+        tokens = head + [(1_000, 61_000), (500, 40_000)] + list(b"xyz") + [(2_997, 3)]
+        expected = bytearray(head)
+        for token in tokens[len(head):]:
+            if isinstance(token, int):
+                expected.append(token)
+            else:
+                length, distance = token
+                for _ in range(length):
+                    expected.append(expected[-distance])
+        out, _ = self.decode(hand_made_deflate64(tokens), True, 4096)
+        self.assertTrue(out == bytes(expected))
+
+    def test_corrupt_data_raises(self) -> None:
+        with self.assertRaises(DeflateError):
+            DeflateDecompressor().decompress(b"\x07" + bytes(10))  # block type 3 doesn't exist
+
+    def test_against_inflate64_if_installed(self) -> None:
+        try:
+            import inflate64
+        except ImportError:
+            self.skipTest("inflate64 is not installed")
+        data = bytes(500_000) + random.Random(1).randbytes(100_000) * 2
+        d = inflate64.Deflater()
+        out, _ = self.decode(d.deflate(data) + d.flush(), True, 10_000)
+        self.assertTrue(out == data)
+
+
+class CryptoTests(unittest.TestCase):
+    def test_aes_fips197_vectors(self) -> None:
+        plain = bytes.fromhex("00112233445566778899aabbccddeeff")
+        vectors = {
+            16: "69c4e0d86a7b0430d8cdb78070b4c55a",
+            24: "dda97ca4864cdfe06eaf70a0ec0d7191",
+            32: "8ea2b7ca516745bfeafc49904b496089",
+        }
+        for size, expected in vectors.items():
+            self.assertEqual(PyAES(bytes(range(size))).encrypt_block(plain).hex(), expected)
+
+    def test_test_helper_zipcrypto_is_readable_by_python_zipfile(self) -> None:
+        archive = encrypted_zip({"a.txt": b"secret data " * 100}, "zipcrypto")
+        with zipfile.ZipFile(io.BytesIO(archive)) as z:
+            self.assertEqual(z.read("a.txt", pwd=PASSWORD), b"secret data " * 100)
+
+
+class LinkTests(unittest.TestCase):
+    def test_share_links(self) -> None:
+        cases = {
+            "https://drive.google.com/file/d/1AbC-dEf_9/view?usp=sharing":
+                "https://drive.usercontent.google.com/download?id=1AbC-dEf_9&export=download&confirm=t",
+            "https://drive.google.com/open?id=XYZ123":
+                "https://drive.usercontent.google.com/download?id=XYZ123&export=download&confirm=t",
+            "https://www.dropbox.com/scl/fi/abc/data.zip?rlkey=k1&dl=0":
+                "https://www.dropbox.com/scl/fi/abc/data.zip?rlkey=k1&dl=1",
+            "https://github.com/owner/repo/blob/main/files/data.zip":
+                "https://github.com/owner/repo/raw/main/files/data.zip",
+            "https://example.com/data.zip": "https://example.com/data.zip",
+        }
+        for link, expected in cases.items():
+            self.assertEqual(direct_link(link), expected)
