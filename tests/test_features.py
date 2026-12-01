@@ -463,3 +463,60 @@ class FeatureTests(unittest.TestCase):
         result = self.run_fetch("spanned.zip", include=["many"])
         self.assertTrue(result.ok, result)
         self.assertTree({k: v for k, v in self.files.items() if k.startswith("many/")})
+
+    # -- tar and compressed files ---------------------------------------------------------
+
+    def test_tar_formats(self) -> None:
+        for name in ("plain.tar", "data.tar.gz", "data.tar.bz2", "data.tar.xz", "noext", "split.tar.gz.001"):
+            with self.subTest(name=name):
+                self.out = tempfile.mkdtemp(prefix="out-", dir=self.tmp)
+                result = self.run_fetch(name)
+                self.assertEqual(result.mode, "tar")
+                self.assertTrue(result.ok, result)
+                self.assertTree(self.tar_files)
+                skipped = {f.name: f.reason for f in result.skipped}
+                self.assertIn("unsafe", skipped["../evil.txt"])
+                self.assertIn("links", skipped["link-to-readme"])
+                self.assertFalse(os.path.exists(os.path.join(self.tmp, "evil.txt")))
+
+    def test_tar_selective(self) -> None:
+        result = self.run_fetch("data.tar.gz", include=["a"])
+        self.assertTrue(result.ok, result)
+        self.assertTree({k: v for k, v in self.tar_files.items() if k.startswith("a/")})
+
+    def test_tar_survives_dropped_connections_mid_stream(self) -> None:
+        self.server.behavior.drop_after = 300_000
+        self.server.behavior.drops_left = 3
+        result = self.run_fetch("data.tar.xz")
+        self.assertTrue(result.ok, result)
+        self.assertTree(self.tar_files)
+
+    def test_tar_resumes_by_skipping_finished_files(self) -> None:
+        self.server.behavior.ranges = False
+        self.server.behavior.drop_after = len(self.tar) - 2_000_000  # in the middle of a/b/text.log
+        self.server.behavior.drops_left = 2  # the probe uses up one
+        first = self.run_fetch("plain.tar")
+        self.assertIsNotNone(first.fatal)
+        self.assertGreater(first.files_written, 0)
+
+        self.server.reset()
+        self.server.behavior.ranges = False
+        second = self.run_fetch("plain.tar")
+        self.assertTrue(second.ok, second)
+        self.assertEqual(second.already_done, first.files_written)
+        self.assertTree(self.tar_files)
+
+    def test_single_compressed_file(self) -> None:
+        result = self.run_fetch("table.csv.gz")
+        self.assertEqual(result.mode, "single")
+        self.assertTrue(result.ok, result)
+        self.assertTree({"table.csv": self.csv})
+
+        self.out = tempfile.mkdtemp(prefix="out-", dir=self.tmp)
+        self.assertTrue(self.run_fetch("two.txt.gz").ok)
+        self.assertTree({"two.txt": b"first part\nsecond part\n"})
+
+        self.out = tempfile.mkdtemp(prefix="out-", dir=self.tmp)
+        result = self.run_fetch("cut.csv.gz")
+        self.assertIsNotNone(result.fatal)
+        self.assertEqual(self.tree(), {})
