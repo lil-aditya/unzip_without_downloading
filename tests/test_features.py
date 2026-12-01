@@ -440,3 +440,26 @@ class FeatureTests(unittest.TestCase):
         self.assertTrue(second.ok, second)
         self.assertTree(self.files)
         self.assertLess(self.server.bytes_sent, len(self.mixed) - 300_000)  # the first 512 KB weren't fetched again
+
+    # -- split archives -------------------------------------------------------------------
+
+    def test_numbered_pieces(self) -> None:
+        for given in ("pieces.zip.001", "pieces.zip.003"):
+            with self.subTest(given=given):
+                self.out = tempfile.mkdtemp(prefix="out-", dir=self.tmp)
+                result = self.run_fetch(given)
+                self.assertTrue(result.ok, result)
+                self.assertTree(self.files)
+
+    def test_spanned_zip(self) -> None:
+        for given in ("spanned.zip", "spanned.z01"):
+            with self.subTest(given=given):
+                self.out = tempfile.mkdtemp(prefix="out-", dir=self.tmp)
+                result = self.run_fetch(given)
+                self.assertTrue(result.ok, result)
+                self.assertTree(self.files)
+
+    def test_spanned_zip_selective(self) -> None:
+        result = self.run_fetch("spanned.zip", include=["many"])
+        self.assertTrue(result.ok, result)
+        self.assertTree({k: v for k, v in self.files.items() if k.startswith("many/")})
