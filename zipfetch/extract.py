@@ -1,13 +1,14 @@
 """Planning and running an extraction straight from a URL.
 
 1. Probe the server: how big is the file, and will it send us parts of it?
+   Look at the first bytes to tell a zip from a tar.gz and friends.
 2. Download only the central directory (the zip's index at the end of the file).
-3. Pick the entries to extract and group neighbouring ones into batches, so a
-   folder of 50,000 small images costs a handful of requests, not 50,000.
-4. Several workers fetch batches in parallel. Each one decompresses straight into
-   the destination file, so the archive itself is never written to disk.
-5. Every finished file is recorded in a journal; an interrupted run picks up
-   where it left off.
+3. Pick the entries to extract. Neighbouring small files are grouped into one
+   range request each; a big file is downloaded as several parallel pieces.
+4. Workers fetch those byte ranges and decompress (and decrypt) them straight into
+   the destination files, so the archive itself is never written to disk.
+5. Every finished file is recorded in a journal, so an interrupted run picks up
+   where it left off. Big uncompressed files even continue mid-file.
 """
 
 from __future__ import annotations
@@ -20,80 +21,35 @@ import time
 import traceback
 from dataclasses import dataclass, field
 
+from .crypto import WrongPassword, checks_crc, decrypt, password_matches
 from .files import (
     DiskFull,
     apply_metadata,
     atomic_write,
+    default_out_dir,
     dest_parts,
     is_disk_full,
     long_path,
+    partial_crc,
+    partial_size,
     same_size,
     wanted,
 )
 from .journal import Journal
+from .model import Failure, NotEnoughSpace, Options, Result
+from .multipart import expand, load_zip
 from .progress import Progress, fmt_size
-from .source import ByteStream, SourceError, strip_query
-from .zipformat import (
-    LOCAL_HEADER_SIZE,
-    Archive,
-    Entry,
-    ZipFormatError,
-    inflate,
-    local_header_lengths,
-    read_archive,
-)
+from .source import ByteStream, Cancelled, ParallelRange, SourceError, acquire, strip_query
+from .stream import stream_extract
+from .tarstream import extract_stream_archive, sniff
+from .zipformat import LOCAL_HEADER_SIZE, Archive, Entry, ZipFormatError, inflate, local_header_lengths
 
-
-@dataclass
-class Options:
-    out_dir: str
-    include: list[str] = field(default_factory=list)
-    exclude: list[str] = field(default_factory=list)
-    jobs: int = 4
-    strip: int = 0
-    skip_existing: bool = False
-    ignore_space: bool = False
-    dry_run: bool = False
-    batch_bytes: int = 32 * 1024 * 1024  # max bytes per range request
-    max_gap: int = 1024 * 1024  # read through gaps this small rather than open a new request
-
-
-@dataclass
-class Failure:
-    name: str
-    reason: str
-
-
-@dataclass
-class Result:
-    mode: str = "range"
-    out_dir: str = ""
-    archive_size: int | None = None
-    total_files: int = 0  # files this run set out to write
-    files_written: int = 0
-    bytes_written: int = 0
-    bytes_downloaded: int = 0
-    already_done: int = 0
-    failures: list[Failure] = field(default_factory=list)
-    skipped: list[Failure] = field(default_factory=list)
-    interrupted: bool = False
-    fatal: str | None = None
-    trace: str | None = None
-    seconds: float = 0.0
-
-    @property
-    def ok(self) -> bool:
-        return not (self.failures or self.interrupted or self.fatal)
-
-
-class NotEnoughSpace(Exception):
-    def __init__(self, need: int, free: int, where: str) -> None:
-        super().__init__(f"need {fmt_size(need)} but only {fmt_size(free)} is free at {where}")
-        self.need, self.free, self.where = need, free, where
+__all__ = ["Failure", "NotEnoughSpace", "Options", "Result", "fetch", "make_plan", "plan_batches"]
 
 
 @dataclass
 class Plan:
+    key: str  # identifies the archive; used to name temporary files
     selected: list[Entry]
     dest: dict[int, str]
     skipped: list[Failure]
@@ -101,14 +57,18 @@ class Plan:
     todo_dirs: list[Entry]
     already_done: int
     batches: list[list[Entry]]
+    partial: dict[int, int] = field(default_factory=dict)  # bytes already on disk for big stored files
+
+    def tag(self, entry: Entry) -> str:
+        return f"{self.key}-{entry.index}"
 
     @property
     def download_bytes(self) -> int:
-        return sum(b[-1].end_offset - b[0].header_offset for b in self.batches)
+        return sum(b[-1].end_offset - b[0].header_offset for b in self.batches) - sum(self.partial.values())
 
     @property
     def write_bytes(self) -> int:
-        return sum(e.size for e in self.todo_files)
+        return sum(e.size for e in self.todo_files) - sum(self.partial.values())
 
     @property
     def selected_bytes(self) -> int:
@@ -125,11 +85,18 @@ def free_space(path: str) -> int:
     return shutil.disk_usage(probe).free
 
 
-def plan_batches(entries: list[Entry], batch_bytes: int, max_gap: int) -> list[list[Entry]]:
-    """Group entries that sit close together in the archive into single range requests."""
+def plan_batches(entries: list[Entry], batch_bytes: int, max_gap: int, big_entry: int | None = None) -> list[list[Entry]]:
+    """Group entries that sit close together in the archive into single range requests.
+
+    Entries of `big_entry` bytes or more always get a batch of their own; they are
+    downloaded in parallel pieces instead.
+    """
     batches: list[list[Entry]] = []
     current: list[Entry] = []
     for entry in sorted(entries, key=lambda e: e.header_offset):
+        if big_entry is not None and entry.span >= big_entry:
+            batches.append([entry])
+            continue
         if current:
             gap = entry.header_offset - current[-1].end_offset
             if 0 <= gap <= max_gap and entry.end_offset - current[0].header_offset <= batch_bytes:
@@ -145,7 +112,8 @@ def plan_batches(entries: list[Entry], batch_bytes: int, max_gap: int) -> list[l
 
 
 def make_plan(archive: Archive, opts: Options, journal_done: set[int]) -> Plan:
-    out_dir = os.path.abspath(opts.out_dir)
+    out_dir = os.path.abspath(opts.out_dir or ".")
+    have_password = opts.password is not None
     selected: list[Entry] = []
     dest: dict[int, str] = {}
     skipped: list[Failure] = []
@@ -158,46 +126,47 @@ def make_plan(archive: Archive, opts: Options, journal_done: set[int]) -> Plan:
             continue
         if not parts:
             continue  # removed entirely by --strip-components
-        problem = entry.problem()
+        problem = entry.problem(have_password)
         if problem:
             skipped.append(Failure(entry.name, problem))
             continue
         selected.append(entry)
         dest[entry.index] = os.path.join(out_dir, *parts)
 
-    todo_files: list[Entry] = []
-    todo_dirs: list[Entry] = []
-    already_done = 0
+    plan = Plan(archive.digest[:8], selected, dest, skipped, [], [], 0, [])
     for entry in selected:
         if entry.is_dir:
-            todo_dirs.append(entry)
+            plan.todo_dirs.append(entry)
             continue
         path = dest[entry.index]
         if (entry.index in journal_done or opts.skip_existing) and same_size(path, entry.size):
-            already_done += 1
+            plan.already_done += 1
             continue
-        todo_files.append(entry)
+        plan.todo_files.append(entry)
+        if entry.span >= opts.big_entry and entry.method == 0 and not entry.encrypted:
+            have = partial_size(path, plan.tag(entry))
+            if 0 < have <= entry.size:
+                plan.partial[entry.index] = have
 
     # Smaller batches for smaller archives, so every worker has something to download.
-    span = sum(e.end_offset - e.header_offset for e in todo_files)
+    span = sum(e.span for e in plan.todo_files)
     batch_bytes = min(opts.batch_bytes, max(256 * 1024, span // (max(1, opts.jobs) * 4)))
-    batches = plan_batches(todo_files, batch_bytes, opts.max_gap)
-    return Plan(selected, dest, skipped, todo_files, todo_dirs, already_done, batches)
-
-
-class _Stopped(Exception):
-    pass
+    plan.batches = plan_batches(plan.todo_files, batch_bytes, opts.max_gap, opts.big_entry)
+    return plan
 
 
 class RangeExtractor:
     """Fetches the planned batches with a pool of worker threads."""
 
-    def __init__(self, source, plan: Plan, journal: Journal, progress: Progress, jobs: int) -> None:
+    def __init__(self, source, plan: Plan, journal: Journal, progress: Progress, opts: Options) -> None:
         self.source = source
         self.plan = plan
         self.journal = journal
         self.progress = progress
-        self.jobs = max(1, jobs)
+        self.opts = opts
+        self.jobs = max(1, opts.jobs)
+        self.password = opts.password_bytes
+        self.slots = threading.Semaphore(self.jobs)  # caps simultaneous connections
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.failures: list[Failure] = []
@@ -254,7 +223,7 @@ class RangeExtractor:
                 return
             try:
                 self._run_batch(batch)
-            except _Stopped:
+            except Cancelled:
                 return
             except (SourceError, DiskFull) as exc:
                 self._set_fatal(str(exc))
@@ -264,39 +233,81 @@ class RangeExtractor:
                 self._set_fatal(f"unexpected error: {exc!r}")
                 return
 
-    def _run_batch(self, batch: list[Entry]) -> None:
-        start, end = batch[0].header_offset, batch[-1].end_offset
-        stream = ByteStream(self.source.iter_range(start, end), start, self.progress.add_net)
+    def _guarded(self, entry: Entry, action) -> None:
+        """Run one entry's extraction; its own problems are recorded, not fatal."""
         try:
-            for entry in batch:
-                if self.stop.is_set():
-                    raise _Stopped
-                if entry.header_offset < stream.pos:
-                    self._fail(entry, "overlaps another entry (corrupt or malicious archive)")
-                    continue
-                stream.skip(entry.header_offset - stream.pos)
-                try:
-                    self._extract(entry, stream)
-                except ZipFormatError as exc:
-                    self._fail(entry, str(exc))
-                except OSError as exc:
-                    if is_disk_full(exc):
-                        raise DiskFull(
-                            f"the disk is full (while writing {entry.name}). Free some space and run "
-                            "the same command again: finished files are kept and skipped"
-                        ) from exc
-                    self._fail(entry, f"could not write it: {exc.strerror or exc}")
-        finally:
-            stream.close()
+            action()
+        except ZipFormatError as exc:
+            self._fail(entry, str(exc))
+        except OSError as exc:
+            if is_disk_full(exc):
+                raise DiskFull(
+                    f"the disk is full (while writing {entry.name}). Free some space and run "
+                    "the same command again: finished files are kept and skipped"
+                ) from exc
+            self._fail(entry, f"could not write it: {exc.strerror or exc}")
 
-    def _extract(self, entry: Entry, stream: ByteStream) -> None:
+    def _run_batch(self, batch: list[Entry]) -> None:
+        if len(batch) == 1 and batch[0].span >= self.opts.big_entry:
+            self._guarded(batch[0], lambda: self._extract_big(batch[0]))
+            return
+        acquire(self.slots, self.stop)
+        try:
+            start, end = batch[0].header_offset, batch[-1].end_offset
+            stream = ByteStream(self.source.iter_range(start, end), start, self.progress.add_net)
+            try:
+                for entry in batch:
+                    if self.stop.is_set():
+                        raise Cancelled
+                    if entry.header_offset < stream.pos:
+                        self._fail(entry, "overlaps another entry (corrupt or malicious archive)")
+                        continue
+                    stream.skip(entry.header_offset - stream.pos)
+                    self._guarded(entry, lambda: self._extract_from_stream(entry, stream))
+            finally:
+                stream.close()
+        finally:
+            self.slots.release()
+
+    def _extract_from_stream(self, entry: Entry, stream: ByteStream) -> None:
         name_len, extra_len = local_header_lengths(stream.read_exact(LOCAL_HEADER_SIZE))
         stream.skip(name_len + extra_len)
         if stream.pos + entry.comp_size > entry.end_offset:
             raise ZipFormatError("its data overlaps the next entry (corrupt or malicious archive)")
+        self._write(entry, stream.iter_exact(entry.comp_size))
+
+    def _extract_big(self, entry: Entry) -> None:
+        header = self.source.read_range(entry.header_offset, entry.header_offset + LOCAL_HEADER_SIZE)
+        name_len, extra_len = local_header_lengths(header)
+        data_start = entry.header_offset + LOCAL_HEADER_SIZE + name_len + extra_len
+        if data_start + entry.comp_size > entry.end_offset:
+            raise ZipFormatError("its data overlaps the next entry (corrupt or malicious archive)")
+        resume = self.plan.partial.get(entry.index, 0)
+        crc = 0
+        if resume:
+            crc = partial_crc(self.plan.dest[entry.index], self.plan.tag(entry), resume)
+            self.progress.info(f"  continuing {entry.name} from {fmt_size(resume)}")
+        pieces = ParallelRange(
+            self.source,
+            data_start + resume,
+            data_start + entry.comp_size,
+            segment=self.opts.segment,
+            parallel=self.jobs,
+            on_bytes=self.progress.add_net,
+            stop=self.stop,
+            slots=self.slots,
+        )
+        # Only uncompressed, unencrypted data can be continued from the middle later.
+        resumable = entry.method == 0 and not entry.encrypted
+        self._write(entry, pieces, resume=resume, crc=crc, keep_partial=resumable)
+
+    def _write(self, entry: Entry, raw, *, resume: int = 0, crc: int = 0, keep_partial: bool = False) -> None:
         dest = self.plan.dest[entry.index]
-        data = self._until_stopped(stream.iter_exact(entry.comp_size))
-        written = atomic_write(dest, entry.index, inflate(entry, data))
+        data = self._until_stopped(raw)
+        if entry.encrypted:
+            data = decrypt(entry, data, self.password)
+        out = inflate(entry, data, check_crc=checks_crc(entry), crc=crc, total=resume)
+        written = atomic_write(dest, self.plan.tag(entry), out, append=resume > 0, keep_partial=keep_partial)
         apply_metadata(dest, entry)
         self.journal.mark(entry.index)
         self.progress.file_done()
@@ -307,22 +318,31 @@ class RangeExtractor:
     def _until_stopped(self, chunks):
         for chunk in chunks:
             if self.stop.is_set():
-                raise _Stopped
+                raise Cancelled
             yield chunk
 
 
 def describe_plan(source, archive: Archive, plan: Plan, opts: Options, progress: Progress) -> None:
     say = progress.info
     files = archive.files
-    say(f"zipfetch  {source.name or 'archive'}  ({fmt_size(archive.size)} on the server)")
+    say(f"zipfetch  {source.name or 'archive'}  ({fmt_size(archive.size)})")
+    original = getattr(source, "original_url", None)
+    if original and original != getattr(source, "url", original):
+        say("  link       converted to a direct download link")
+    parts = getattr(source, "parts", None)
+    if parts:
+        say(f"  parts      {len(parts)} files joined")
     say(f"  contents   {len(files):,} files, {fmt_size(sum(e.size for e in files))} unpacked")
     if opts.include or opts.exclude:
         selected_files = [e for e in plan.selected if not e.is_dir]
         say(f"  selected   {len(selected_files):,} files, {fmt_size(plan.selected_bytes)} unpacked")
     if plan.already_done:
         say(f"  resuming   {plan.already_done:,} files already extracted, {len(plan.todo_files):,} to go")
+    if plan.partial:
+        say(f"  resuming   {fmt_size(sum(plan.partial.values()))} of partly downloaded big files")
     say(
-        f"  transfer   download {fmt_size(plan.download_bytes)} in {len(plan.batches):,} requests,"
+        f"  transfer   download {fmt_size(plan.download_bytes)} in {len(plan.batches):,}"
+        f" request{'s' if len(plan.batches) != 1 else ''},"
         f" write {fmt_size(plan.write_bytes)}"
     )
     browser_way = archive.size + plan.selected_bytes
@@ -334,19 +354,50 @@ def describe_plan(source, archive: Archive, plan: Plan, opts: Options, progress:
         say(f"  skipping   {len(plan.skipped):,} entries that can't be extracted (listed at the end)")
 
 
+def _settle_password(source, archive: Archive, opts: Options, progress: Progress) -> None:
+    """Get a password if selected entries need one, and check it before downloading anything big."""
+    encrypted = [
+        e for e in archive.entries
+        if e.encrypted and not e.is_dir and e.problem(have_password=True) is None
+        and wanted(e.name, opts.include, opts.exclude)
+    ]
+    if not encrypted:
+        return
+    if opts.password is None and opts.ask_password is not None:
+        opts.password = opts.ask_password()
+    if opts.password is None:
+        return  # the encrypted entries are reported as skipped
+    sample = min(encrypted, key=lambda e: e.comp_size)
+    for attempt in range(3):
+        if password_matches(source, sample, opts.password_bytes):
+            return
+        if opts.ask_password is None or attempt == 2:
+            raise WrongPassword("wrong password")
+        progress.warn("Wrong password, try again.")
+        opts.password = opts.ask_password()
+        if opts.password is None:
+            raise WrongPassword("wrong password")
+
+
 def fetch(source, opts: Options, progress: Progress) -> Result:
-    """Extract (part of) the archive at `source` into opts.out_dir."""
+    """Extract (part of) the archive at `source`."""
     if not getattr(source, "probed", False):
         source.probe()
-    if not source.supports_range:
-        from .stream import stream_extract
+    source = expand(source)
+    kind, head, chunks = sniff(source)
+    if kind != "zip":
+        return extract_stream_archive(source, opts, progress, kind, head, chunks)
 
+    if opts.out_dir is None:
+        opts.out_dir = default_out_dir(source.name)
+    if not source.supports_range:
         progress.warn("note: this server doesn't support partial (range) downloads.")
         progress.warn("      Streaming instead: the archive is still never saved, but the whole of it is")
         progress.warn("      downloaded, and a dropped connection means downloading again (finished files are kept).")
-        return stream_extract(source, opts, progress)
+        return stream_extract(source, opts, progress, chunks)
 
-    archive = read_archive(source)
+    source, archive = load_zip(source)
+    _settle_password(source, archive, opts, progress)
     out_dir = os.path.abspath(opts.out_dir)
     journal = Journal(out_dir, archive.digest[:16])
     plan = make_plan(archive, opts, journal.load())
@@ -374,7 +425,7 @@ def fetch(source, opts: Options, progress: Progress) -> Result:
         return result
 
     journal.open({"url": strip_query(getattr(source, "url", "")), "size": archive.size})
-    extractor = RangeExtractor(source, plan, journal, progress, opts.jobs)
+    extractor = RangeExtractor(source, plan, journal, progress, opts)
     progress.info()
     progress.start(plan.download_bytes, len(plan.todo_files))
     try:
