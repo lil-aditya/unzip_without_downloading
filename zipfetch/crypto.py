@@ -64,3 +64,96 @@ class ZipCryptoDecrypter:
             k2 = (k2 >> 8) ^ table[(k2 ^ (k1 >> 24)) & 0xFF]
         self.k0, self.k1, self.k2 = k0, k1, k2
         return bytes(out)
+
+
+# -- AES (encryption direction only: counter mode never needs to decrypt a block) ----
+
+
+def _rotl8(x: int, shift: int) -> int:
+    return ((x << shift) | (x >> (8 - shift))) & 0xFF
+
+
+def _make_sbox() -> list[int]:
+    # Walk the multiplicative group of GF(2^8) with generator 3, keeping p and its
+    # inverse q in step, and apply the affine transform to each inverse.
+    sbox = [0] * 256
+    p = q = 1
+    while True:
+        p = p ^ ((p << 1) & 0xFF) ^ (0x1B if p & 0x80 else 0)
+        q ^= q << 1
+        q ^= q << 2
+        q ^= q << 4
+        q &= 0xFF
+        if q & 0x80:
+            q ^= 0x09
+        sbox[p] = q ^ _rotl8(q, 1) ^ _rotl8(q, 2) ^ _rotl8(q, 3) ^ _rotl8(q, 4) ^ 0x63
+        if p == 1:
+            break
+    sbox[0] = 0x63
+    return sbox
+
+
+_SBOX = _make_sbox()
+
+
+def _xtime(a: int) -> int:
+    return ((a << 1) ^ 0x1B) & 0xFF if a & 0x80 else a << 1
+
+
+def _ror32(x: int, n: int) -> int:
+    return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF
+
+
+_T0 = [(_xtime(s) << 24) | (s << 16) | (s << 8) | (_xtime(s) ^ s) for s in _SBOX]
+_T1 = [_ror32(t, 8) for t in _T0]
+_T2 = [_ror32(t, 16) for t in _T0]
+_T3 = [_ror32(t, 24) for t in _T0]
+
+
+class PyAES:
+    """AES block encryption (FIPS-197), 128/192/256-bit keys."""
+
+    def __init__(self, key: bytes) -> None:
+        if len(key) not in (16, 24, 32):
+            raise ValueError("AES keys are 16, 24 or 32 bytes")
+        nk = len(key) // 4
+        self.rounds = nk + 6
+        words = list(struct.unpack(f">{nk}I", key))
+        rcon = 1
+        sbox = _SBOX
+        for i in range(nk, 4 * (self.rounds + 1)):
+            t = words[i - 1]
+            if i % nk == 0:
+                t = ((t << 8) & 0xFFFFFFFF) | (t >> 24)  # RotWord
+                t = (sbox[t >> 24] << 24) | (sbox[(t >> 16) & 0xFF] << 16) | (sbox[(t >> 8) & 0xFF] << 8) | sbox[t & 0xFF]
+                t ^= rcon << 24
+                rcon = _xtime(rcon)
+            elif nk > 6 and i % nk == 4:
+                t = (sbox[t >> 24] << 24) | (sbox[(t >> 16) & 0xFF] << 16) | (sbox[(t >> 8) & 0xFF] << 8) | sbox[t & 0xFF]
+            words.append(words[i - nk] ^ t)
+        self._w = words
+
+    def encrypt_block(self, block: bytes) -> bytes:
+        w = self._w
+        t0, t1, t2, t3, sbox = _T0, _T1, _T2, _T3, _SBOX
+        s0, s1, s2, s3 = struct.unpack(">4I", block)
+        s0 ^= w[0]
+        s1 ^= w[1]
+        s2 ^= w[2]
+        s3 ^= w[3]
+        k = 4
+        for _ in range(self.rounds - 1):
+            n0 = t0[s0 >> 24] ^ t1[(s1 >> 16) & 0xFF] ^ t2[(s2 >> 8) & 0xFF] ^ t3[s3 & 0xFF] ^ w[k]
+            n1 = t0[s1 >> 24] ^ t1[(s2 >> 16) & 0xFF] ^ t2[(s3 >> 8) & 0xFF] ^ t3[s0 & 0xFF] ^ w[k + 1]
+            n2 = t0[s2 >> 24] ^ t1[(s3 >> 16) & 0xFF] ^ t2[(s0 >> 8) & 0xFF] ^ t3[s1 & 0xFF] ^ w[k + 2]
+            n3 = t0[s3 >> 24] ^ t1[(s0 >> 16) & 0xFF] ^ t2[(s1 >> 8) & 0xFF] ^ t3[s2 & 0xFF] ^ w[k + 3]
+            s0, s1, s2, s3 = n0, n1, n2, n3
+            k += 4
+        r0 = (sbox[s0 >> 24] << 24) | (sbox[(s1 >> 16) & 0xFF] << 16) | (sbox[(s2 >> 8) & 0xFF] << 8) | sbox[s3 & 0xFF]
+        r1 = (sbox[s1 >> 24] << 24) | (sbox[(s2 >> 16) & 0xFF] << 16) | (sbox[(s3 >> 8) & 0xFF] << 8) | sbox[s0 & 0xFF]
+        r2 = (sbox[s2 >> 24] << 24) | (sbox[(s3 >> 16) & 0xFF] << 16) | (sbox[(s0 >> 8) & 0xFF] << 8) | sbox[s1 & 0xFF]
+        r3 = (sbox[s3 >> 24] << 24) | (sbox[(s0 >> 16) & 0xFF] << 16) | (sbox[(s1 >> 8) & 0xFF] << 8) | sbox[s2 & 0xFF]
+        return struct.pack(">4I", r0 ^ w[k], r1 ^ w[k + 1], r2 ^ w[k + 2], r3 ^ w[k + 3])
+
+    def encrypt_blocks(self, data: bytes) -> bytes:
+        return b"".join(self.encrypt_block(data[i : i + 16]) for i in range(0, len(data), 16))
