@@ -206,3 +206,87 @@ class WinZipAESDecrypter:
     def verify(self, code: bytes) -> None:
         if not hmac.compare_digest(self._mac.digest()[:10], code):
             raise ZipFormatError("authentication failed: the data is corrupt or was tampered with")
+
+
+# -- entry pipeline -------------------------------------------------------------------
+
+
+class _Taker:
+    """Takes exact byte counts from an iterator of chunks."""
+
+    def __init__(self, chunks: Iterable) -> None:
+        self._it = iter(chunks)
+        self._buf = b""
+
+    def take(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            try:
+                self._buf += bytes(next(self._it))
+            except StopIteration:
+                raise ZipFormatError("encrypted data is truncated") from None
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return out
+
+    def stream(self, n: int) -> Iterator[bytes]:
+        while n > 0:
+            if not self._buf:
+                try:
+                    self._buf = bytes(next(self._it))
+                except StopIteration:
+                    raise ZipFormatError("encrypted data is truncated") from None
+            piece, self._buf = self._buf[:n], self._buf[n:]
+            n -= len(piece)
+            yield piece
+
+
+def decrypt(entry: Entry, chunks: Iterable, password: bytes) -> Iterator[bytes]:
+    """Turn an encrypted entry's raw bytes (exactly comp_size of them) into its compressed data."""
+    taker = _Taker(chunks)
+    if entry.aes is not None:
+        strength = entry.aes[0]
+        salt_size = AES_SALT_SIZE[strength]
+        header = taker.take(salt_size + 2)
+        decrypter = WinZipAESDecrypter(password, strength, header[:salt_size], header[salt_size:])
+        body = entry.comp_size - salt_size - 2 - 10
+        if body < 0:
+            raise ZipFormatError("encrypted entry is too short")
+        for piece in taker.stream(body):
+            yield decrypter.decrypt(piece)
+        decrypter.verify(taker.take(10))
+        return
+    if entry.comp_size < 12:
+        raise ZipFormatError("encrypted entry is too short")
+    decrypter = ZipCryptoDecrypter(password)
+    header = decrypter.decrypt(taker.take(12))
+    # The last header byte repeats part of the CRC (or of the time, when sizes follow the data).
+    check = (entry.dos_time >> 8) & 0xFF if entry.flags & 0x08 else (entry.crc >> 24) & 0xFF
+    if header[11] != check:
+        raise WrongPassword("wrong password")
+    for piece in taker.stream(entry.comp_size - 12):
+        yield decrypter.decrypt(piece)
+
+
+def password_matches(source, entry: Entry, password: bytes) -> bool:
+    """Check a password against one entry, downloading only its first few bytes."""
+    from .zipformat import LOCAL_HEADER_SIZE, local_header_lengths
+
+    name_len, extra_len = local_header_lengths(
+        source.read_range(entry.header_offset, entry.header_offset + LOCAL_HEADER_SIZE)
+    )
+    start = entry.header_offset + LOCAL_HEADER_SIZE + name_len + extra_len
+    if entry.aes is not None:
+        salt_size = AES_SALT_SIZE[entry.aes[0]]
+        header = source.read_range(start, start + salt_size + 2)
+        try:
+            WinZipAESDecrypter(password, entry.aes[0], header[:salt_size], header[salt_size:])
+        except WrongPassword:
+            return False
+        return True
+    header = ZipCryptoDecrypter(password).decrypt(source.read_range(start, start + 12))
+    check = (entry.dos_time >> 8) & 0xFF if entry.flags & 0x08 else (entry.crc >> 24) & 0xFF
+    return header[11] == check
+
+
+def checks_crc(entry: Entry) -> bool:
+    """AE-2 entries store no CRC (the HMAC protects them instead)."""
+    return not (entry.aes is not None and entry.aes[1] == 2)
