@@ -1,0 +1,61 @@
+name: release
+
+# Push a tag like v0.2.0 to build standalone programs (no Python needed) and attach
+# them to a GitHub release. Run it by hand to just build them as downloadable artifacts.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            asset: zipfetch-windows-x64.exe
+          - os: ubuntu-latest
+            asset: zipfetch-linux-x64
+          - os: macos-latest
+            asset: zipfetch-macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m unittest
+      - name: Install PyInstaller and the optional speed-ups (bundled into the program)
+        run: python -m pip install pyinstaller inflate64 cryptography
+      - run: pyinstaller --onefile --name zipfetch --paths . packaging/zipfetch_main.py
+      - name: Name the program for this platform and check that it runs
+        shell: bash
+        run: |
+          if [ -f dist/zipfetch.exe ]; then mv dist/zipfetch.exe "dist/${{ matrix.asset }}"; else mv dist/zipfetch "dist/${{ matrix.asset }}"; fi
+          "./dist/${{ matrix.asset }}" --version
+          "./dist/${{ matrix.asset }}" ls tests/data/deflate64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "${{ github.ref_name }}" assets/*
+          --repo "${{ github.repository }}"
+          --title "zipfetch ${{ github.ref_name }}"
+          --generate-notes
