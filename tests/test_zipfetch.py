@@ -51,8 +51,10 @@ def make_files() -> dict[str, bytes]:
 
 def write_zip(target, files: dict[str, bytes], *, methods=METHOD_FOR, dirs=("emptydir/",), force_zip64=False):
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as z:
-        for d in dirs:
-            z.mkdir(d)
+        for d in dirs:  # (ZipFile.mkdir needs Python 3.11+)
+            info = zipfile.ZipInfo(d, date_time=DATE)
+            info.external_attr = (0o40755 << 16) | 0x10
+            z.writestr(info, b"")
         for name, data in files.items():
             info = zipfile.ZipInfo(name, date_time=DATE)
             info.compress_type = methods.get(name, zipfile.ZIP_DEFLATED)
@@ -134,7 +136,7 @@ class ZipfetchTests(unittest.TestCase):
 
         locked = bytearray(cls.mixed_bytes)
         patch_central(locked, "readme.txt", flags_or=0x1)
-        patch_central(locked, "a/b/text.log", method=9)  # deflate64
+        patch_central(locked, "a/b/text.log", method=98)  # PPMd: not supported
         with open(os.path.join(root, "locked.zip"), "wb") as f:
             f.write(locked)
 
@@ -259,7 +261,7 @@ class ZipfetchTests(unittest.TestCase):
         again = self.run_fetch("mixed.zip", skip_existing=True)
         self.assertEqual(again.files_written, 0)
         self.assertEqual(again.already_done, len(self.files))
-        self.assertLessEqual(self.server.requests, 2)  # probe + index only
+        self.assertLessEqual(self.server.requests, 3)  # probe + file type + index only
 
     def test_follows_redirects(self) -> None:
         result = self.run_fetch("redirect/mixed.zip", include=["readme.txt"])
@@ -309,8 +311,8 @@ class ZipfetchTests(unittest.TestCase):
     def test_encrypted_and_unsupported_entries_are_skipped(self) -> None:
         result = self.run_fetch("locked.zip")
         reasons = {f.name: f.reason for f in result.skipped}
-        self.assertIn("encrypted", reasons["readme.txt"])
-        self.assertIn("deflate64", reasons["a/b/text.log"])
+        self.assertIn("needs a password", reasons["readme.txt"])
+        self.assertIn("ppmd", reasons["a/b/text.log"])
         expected = {k: v for k, v in self.files.items() if k not in ("readme.txt", "a/b/text.log")}
         self.assertTree(expected)
 
