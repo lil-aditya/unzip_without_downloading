@@ -157,3 +157,52 @@ class PyAES:
 
     def encrypt_blocks(self, data: bytes) -> bytes:
         return b"".join(self.encrypt_block(data[i : i + 16]) for i in range(0, len(data), 16))
+
+
+def _block_encrypter(key: bytes):
+    """A function encrypting a run of 16-byte blocks independently (ECB)."""
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    except ImportError:
+        return PyAES(key).encrypt_blocks
+    encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    return encryptor.update
+
+
+def _xor(data, keystream: bytes) -> bytes:
+    n = len(data)
+    return (int.from_bytes(data, "little") ^ int.from_bytes(keystream[:n], "little")).to_bytes(n, "little")
+
+
+AES_SALT_SIZE = {1: 8, 2: 12, 3: 16}
+AES_KEY_SIZE = {1: 16, 2: 24, 3: 32}
+
+
+class WinZipAESDecrypter:
+    """WinZip AE-1/AE-2: PBKDF2-HMAC-SHA1 keys, AES-CTR with a little-endian counter."""
+
+    def __init__(self, password: bytes, strength: int, salt: bytes, check: bytes) -> None:
+        size = AES_KEY_SIZE[strength]
+        material = hashlib.pbkdf2_hmac("sha1", password, salt, 1000, 2 * size + 2)
+        if not hmac.compare_digest(material[-2:], check):
+            raise WrongPassword("wrong password")
+        self._encrypt = _block_encrypter(material[:size])
+        self._mac = hmac.new(material[size : 2 * size], digestmod=hashlib.sha1)
+        self._counter = 1
+        self._keystream = b""
+
+    def decrypt(self, data) -> bytes:
+        self._mac.update(data)
+        short = len(data) - len(self._keystream)
+        if short > 0:
+            blocks = (short + 15) // 16
+            counters = b"".join((self._counter + i).to_bytes(16, "little") for i in range(blocks))
+            self._counter += blocks
+            self._keystream += self._encrypt(counters)
+        out = _xor(data, self._keystream)
+        self._keystream = self._keystream[len(data) :]
+        return out
+
+    def verify(self, code: bytes) -> None:
+        if not hmac.compare_digest(self._mac.digest()[:10], code):
+            raise ZipFormatError("authentication failed: the data is corrupt or was tampered with")
