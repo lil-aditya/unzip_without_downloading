@@ -54,3 +54,62 @@ class MultiSource:
     def iter_all(self, chunk: int = CHUNK):
         for part in self.parts:
             yield from part.iter_all(chunk)
+
+
+def _probe(part, missing_message: str):
+    if not part.probed:
+        try:
+            part.probe()
+        except NotFound as exc:
+            raise SourceError(missing_message) from exc
+    if part.size is None:
+        raise SourceError(f"{part.path_name}: the server did not report its size, so split parts can't be joined")
+    return part
+
+
+def expand(source):
+    """If `source` is one piece of a numbered split (name.001, name.002...), join all pieces.
+
+    For a spanned zip piece (name.z01...), switch to the final name.zip part;
+    load_zip() then gathers the rest once the index says how many parts exist.
+    """
+    name = getattr(source, "path_name", "") or ""
+    match = NUMBERED.match(name)
+    if match:
+        base, width = match["base"], len(match["num"])
+        parts = []
+        number = 1
+        while True:
+            part_name = f"{base}.{number:0{width}d}"
+            part = source if part_name == name else source.sibling(part_name)
+            if not part.probed:
+                try:
+                    part.probe()
+                except NotFound:
+                    if number == 1:
+                        raise SourceError(f"the first piece ({part_name}) was not found next to {name}") from None
+                    break
+            parts.append(_probe(part, f"{part_name} is missing"))
+            number += 1
+        return parts[0] if len(parts) == 1 else MultiSource(parts, base)
+
+    match = SPANNED.match(name)
+    if match:
+        last_name = match["base"] + ".zip"
+        return _probe(source.sibling(last_name), f"the last part ({last_name}) was not found next to {name}")
+    return source
+
+
+def load_zip(source) -> tuple[object, Archive]:
+    """Read the zip index, gathering the other parts first if it's a spanned archive."""
+    try:
+        return source, read_archive(source)
+    except SpannedArchive as exc:
+        name = source.path_name
+        base = name[:-4] if name.lower().endswith(".zip") else name
+        parts = []
+        for number in range(1, exc.parts):
+            part_name = f"{base}.z{number:02d}"
+            parts.append(_probe(source.sibling(part_name), f"part {part_name} of the split archive is missing"))
+        multi = MultiSource(parts + [source], name)
+        return multi, read_archive(multi, disk_offsets=multi.offsets)
