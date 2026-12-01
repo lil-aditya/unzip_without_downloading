@@ -137,3 +137,97 @@ def _exactly(fileobj, size: int):
         yield block
     if total != size:
         raise ZipFormatError(f"expected {size:,} bytes but the archive ended after {total:,}")
+
+
+def extract_stream_archive(source, opts: Options, progress: Progress, kind: str, head: bytes, chunks) -> Result:
+    if chunks is None:
+        # Range support: a dropped connection can pick up mid-stream instead of failing.
+        chunks = source.iter_range(0, source.size) if source.supports_range and source.size else source.iter_all()
+    chunks = _counted(chunks, progress.add_net)
+    if is_tar(kind, head, source.name):
+        if opts.out_dir is None:
+            opts.out_dir = default_out_dir(source.name)
+        return _extract_tar(source, opts, progress, chunks)
+    if opts.out_dir is None:
+        opts.out_dir = "."
+    return _extract_single(source, opts, progress, kind, chunks)
+
+
+def _extract_tar(source, opts: Options, progress: Progress, chunks) -> Result:
+    out_dir = os.path.abspath(opts.out_dir)
+    identity = f"{strip_query(getattr(source, 'url', ''))}|{source.size}"
+    journal = Journal(out_dir, "tar-" + hashlib.sha1(identity.encode()).hexdigest()[:16])
+    done = journal.load()
+    result = Result(mode="tar", out_dir=out_dir, archive_size=source.size)
+    progress.info(f"zipfetch  {source.name or 'archive'}  (tar archive, read front to back)")
+    if opts.dry_run:
+        progress.info("  tar archives have no index, so a dry run can't show their contents without downloading them.")
+        return result
+    journal.open({"url": strip_query(getattr(source, "url", "")), "size": source.size})
+    progress.info()
+    progress.start(source.size, None)
+    reader = io.BufferedReader(_ChunkReader(chunks), 1 << 20)
+    try:
+        with tarfile.open(fileobj=reader, mode="r|*") as archive:
+            for index, member in enumerate(archive):
+                name = member.name
+                if not wanted(name, opts.include, opts.exclude):
+                    continue
+                parts = dest_parts(name, opts.strip)
+                if parts is None:
+                    result.skipped.append(Failure(name, "unsafe path (contains '..'), not extracted"))
+                    continue
+                if not parts:
+                    continue
+                path = os.path.join(out_dir, *parts)
+                if member.isdir():
+                    try:
+                        os.makedirs(long_path(path), exist_ok=True)
+                    except OSError as exc:
+                        result.failures.append(Failure(name, f"could not create folder: {exc.strerror or exc}"))
+                    continue
+                if not member.isfile():
+                    result.skipped.append(Failure(name, "links and special files are not extracted"))
+                    continue
+                if (index in done or opts.skip_existing) and same_size(path, member.size):
+                    result.already_done += 1
+                    continue
+                result.total_files += 1
+                data = archive.extractfile(member)
+                try:
+                    written = atomic_write(path, f"t{index}", _exactly(data, member.size))
+                except OSError as exc:
+                    if is_disk_full(exc):
+                        raise DiskFull(
+                            f"the disk is full (while writing {name}). Free some space and run the same "
+                            "command again: finished files are kept and skipped"
+                        ) from exc
+                    result.failures.append(Failure(name, f"could not write it: {exc.strerror or exc}"))
+                    continue
+                try:
+                    os.utime(long_path(path), (member.mtime, member.mtime))
+                    if os.name != "nt":
+                        os.chmod(path, (member.mode & 0o777) | 0o600)
+                except (OSError, OverflowError, ValueError):
+                    pass
+                journal.mark(index)
+                progress.file_done()
+                result.files_written += 1
+                result.bytes_written += written
+    except KeyboardInterrupt:
+        result.interrupted = True
+    except (SourceError, DiskFull) as exc:
+        result.fatal = str(exc)
+    except ZipFormatError as exc:
+        result.fatal = f"the archive is truncated ({exc})"
+    except STREAM_ERRORS as exc:
+        result.fatal = f"this isn't a valid tar archive, or it is corrupt or truncated ({exc})"
+    finally:
+        progress.finish()
+        journal.close()
+
+    result.bytes_downloaded = progress.net
+    result.seconds = progress.elapsed()
+    if result.ok:
+        journal.discard()
+    return result
