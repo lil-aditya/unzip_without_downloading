@@ -13,7 +13,8 @@ import os
 import struct
 import zlib
 
-from .extract import Failure, Options, Result
+from .crypto import checks_crc, decrypt
+from .model import Failure, Options, Result
 from .files import DiskFull, apply_metadata, atomic_write, dest_parts, is_disk_full, long_path, same_size, wanted
 from .journal import Journal
 from .progress import Progress
@@ -27,6 +28,7 @@ from .zipformat import (
     TRAILER_SIGS,
     Entry,
     ZipFormatError,
+    aes_info,
     apply_zip64,
     decode_name,
     inflate,
@@ -49,7 +51,12 @@ def _read_local_entry(stream: ByteStream, index: int, signature: bytes) -> tuple
     for header_id, data in iter_extra(extra):
         if header_id == 0x0001:
             zip64 = True
-            usize, csize, _ = apply_zip64(data, usize, csize, None)
+            usize, csize, _, _ = apply_zip64(data, usize, csize)
+    aes = None
+    info = aes_info(extra)
+    if info is not None and method == 99:
+        strength, version, method = info
+        aes = (strength, version)
     entry = Entry(
         index=index,
         name=decode_name(raw_name, flags, extra),
@@ -61,6 +68,7 @@ def _read_local_entry(stream: ByteStream, index: int, signature: bytes) -> tuple
         header_offset=header_offset,
         dos_date=mdate,
         dos_time=mtime,
+        aes=aes,
     )
     return entry, zip64
 
@@ -71,7 +79,7 @@ def _until_end_of_stream(stream: ByteStream, entry: Entry, zip64: bool):
     Compressed streams mark their own end, so we feed bytes until the decompressor
     says it is done, hand back whatever it read too far, then check the descriptor.
     """
-    decompressor = make_decompressor(entry.method)
+    decompressor = make_decompressor(entry.method, need_unused_data=True)
     crc = out_total = in_total = 0
     while not decompressor.eof:
         try:
@@ -108,17 +116,25 @@ def _until_end_of_stream(stream: ByteStream, entry: Entry, zip64: bool):
     entry.size, entry.comp_size, entry.crc = size, comp_size, expected_crc
 
 
-def _entry_data(stream: ByteStream, entry: Entry, zip64: bool):
+def _entry_data(stream: ByteStream, entry: Entry, zip64: bool, password: bytes | None):
     if entry.flags & 0x08:
+        if entry.encrypted:
+            raise _LostSync(
+                f"{entry.name}: encrypted entries whose size comes after the data can't be "
+                "streamed; this archive needs a server that supports range requests"
+            )
         return _until_end_of_stream(stream, entry, zip64)
-    return inflate(entry, stream.iter_exact(entry.comp_size))
+    raw = stream.iter_exact(entry.comp_size)
+    if entry.encrypted:
+        raw = decrypt(entry, raw, password)
+    return inflate(entry, raw, check_crc=checks_crc(entry))
 
 
 def _skip_entry(stream: ByteStream, entry: Entry, zip64: bool) -> None:
     if not entry.flags & 0x08:
         stream.skip(entry.comp_size)
         return
-    if entry.method == 0 or entry.problem():
+    if entry.method == 0 or entry.encrypted or entry.problem(have_password=True):
         raise _LostSync(
             f"{entry.name}: can't find where this entry ends without range support; "
             "download the archive normally instead"
@@ -127,15 +143,16 @@ def _skip_entry(stream: ByteStream, entry: Entry, zip64: bool) -> None:
         pass
 
 
-def stream_extract(source, opts: Options, progress: Progress) -> Result:
+def stream_extract(source, opts: Options, progress: Progress, chunks=None) -> Result:
     out_dir = os.path.abspath(opts.out_dir)
+    password = opts.password_bytes
     identity = f"{strip_query(getattr(source, 'url', ''))}|{source.size}"
     journal = Journal(out_dir, "stream-" + hashlib.sha1(identity.encode()).hexdigest()[:16])
     done = journal.load()
     result = Result(mode="stream", out_dir=out_dir, archive_size=source.size)
 
     journal.open({"url": strip_query(getattr(source, "url", "")), "size": source.size})
-    stream = ByteStream(source.iter_all(), 0, progress.add_net)
+    stream = ByteStream(source.iter_all() if chunks is None else chunks, 0, progress.add_net)
     progress.start(source.size, None)
     index = -1
     try:
@@ -146,6 +163,8 @@ def stream_extract(source, opts: Options, progress: Progress) -> Result:
                 if index < 0:
                     raise ZipFormatError("the download is empty") from None
                 break
+            if index < 0 and stream.pos == 4 and signature in (DESCRIPTOR_SIG, b"PK00"):
+                continue  # marker at the start of a split archive's first part
             if signature != LOCAL_SIG:
                 if signature in TRAILER_SIGS:
                     break  # reached the central directory: every file has been seen
@@ -162,7 +181,7 @@ def stream_extract(source, opts: Options, progress: Progress) -> Result:
             path = None
             if wanted(entry.name, opts.include, opts.exclude):
                 parts = dest_parts(entry.name, opts.strip)
-                problem = entry.problem()
+                problem = entry.problem(have_password=password is not None)
                 if parts is None:
                     result.skipped.append(Failure(entry.name, "unsafe path (contains '..'), not extracted"))
                 elif parts and problem:
@@ -191,7 +210,7 @@ def stream_extract(source, opts: Options, progress: Progress) -> Result:
                 )
             result.total_files += 1
             try:
-                written = atomic_write(path, index, _entry_data(stream, entry, zip64))
+                written = atomic_write(path, f"s{index}", _entry_data(stream, entry, zip64, password))
             except ZipFormatError as exc:
                 # Corrupt data mid-way through a descriptor entry raises _LostSync instead,
                 # so here we either know the entry's size or have read it to its end.
