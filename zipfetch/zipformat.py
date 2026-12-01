@@ -21,6 +21,8 @@ import zlib
 from dataclasses import dataclass
 from typing import Iterable, Iterator
 
+from .deflate64 import DeflateDecompressor
+
 try:  # Python 3.14+
     from compression import zstd as _zstd  # type: ignore[import-not-found]
 except ImportError:
@@ -33,6 +35,14 @@ class ZipFormatError(Exception):
 
 class UnsupportedEntry(ZipFormatError):
     """The entry cannot be extracted (encrypted, unknown compression, ...)."""
+
+
+class SpannedArchive(ZipFormatError):
+    """This file is the last part of an archive split into several files (.z01, .z02, ... .zip)."""
+
+    def __init__(self, parts: int) -> None:
+        super().__init__(f"this is the last part of an archive split into {parts} files")
+        self.parts = parts
 
 
 LOCAL_SIG = b"PK\x03\x04"
@@ -68,7 +78,7 @@ METHODS = {
     98: "ppmd",
     99: "aes-encrypted",
 }
-SUPPORTED_METHODS = {0, 8, 12, 14, 95} | ({93} if _zstd else set())
+SUPPORTED_METHODS = {0, 8, 9, 12, 14, 95} | ({93} if _zstd else set())
 
 
 def method_name(method: int) -> str:
@@ -91,6 +101,7 @@ class Entry:
     made_by: int = 0
     utc_mtime: int | None = None
     end_offset: int = 0  # where the next entry (or the central directory) begins
+    aes: tuple[int, int] | None = None  # WinZip AES (key strength 1-3, AE version 1-2)
 
     @property
     def is_dir(self) -> bool:
@@ -98,12 +109,29 @@ class Entry:
 
     @property
     def encrypted(self) -> bool:
-        return bool(self.flags & 0x1) or self.method == 99
+        return bool(self.flags & 0x1) or self.aes is not None or self.method == 99
 
-    def problem(self) -> str | None:
+    @property
+    def span(self) -> int:
+        return self.end_offset - self.header_offset
+
+    def encryption(self) -> str | None:
+        if not self.encrypted:
+            return None
+        if self.aes is not None:
+            return f"AES-{64 + 64 * self.aes[0]}"
+        return "ZipCrypto"
+
+    def problem(self, have_password: bool = False) -> str | None:
         """Why this entry can't be extracted, or None if it can."""
-        if self.encrypted:
-            return "encrypted (password-protected)"
+        if self.flags & 0x40:
+            return "uses PKWARE strong encryption (not supported)"
+        if self.method == 99 and self.aes is None:
+            return "encrypted with an unknown method"
+        if self.aes is not None and self.aes[0] not in (1, 2, 3):
+            return "uses an unknown AES key size"
+        if self.encrypted and not have_password:
+            return "encrypted: needs a password (--password)"
         if not self.is_dir and self.method not in SUPPORTED_METHODS:
             return f"unsupported compression ({method_name(self.method)})"
         return None
@@ -164,25 +192,36 @@ def iter_extra(extra: bytes) -> Iterator[tuple[int, bytes]]:
         i += 4 + length
 
 
-def apply_zip64(data: bytes, size: int, comp_size: int, offset: int | None):
-    """Replace 0xFFFFFFFF placeholders with the 64-bit values from a zip64 extra field."""
+def apply_zip64(data: bytes, size: int, comp_size: int, offset: int | None = None, disk: int | None = None):
+    """Replace placeholder values (0xFFFFFFFF / 0xFFFF) with the real ones from a zip64 extra field."""
     k = 0
 
-    def take() -> int:
+    def take(width: int) -> int:
         nonlocal k
-        if k + 8 > len(data):
+        if k + width > len(data):
             raise ZipFormatError("truncated zip64 extra field")
-        value = struct.unpack_from("<Q", data, k)[0]
-        k += 8
+        value = int.from_bytes(data[k : k + width], "little")
+        k += width
         return value
 
     if size == 0xFFFFFFFF:
-        size = take()
+        size = take(8)
     if comp_size == 0xFFFFFFFF:
-        comp_size = take()
+        comp_size = take(8)
     if offset is not None and offset == 0xFFFFFFFF:
-        offset = take()
-    return size, comp_size, offset
+        offset = take(8)
+    if disk is not None and disk == 0xFFFF:
+        disk = take(4)
+    return size, comp_size, offset, disk
+
+
+def aes_info(extra: bytes) -> tuple[int, int, int] | None:
+    """(key strength, AE version, real compression method) from a WinZip AES extra field."""
+    for header_id, data in iter_extra(extra):
+        if header_id == 0x9901 and len(data) >= 7:
+            version, _vendor, strength, method = struct.unpack_from("<H2sBH", data)
+            return strength, version, method
+    return None
 
 
 def decode_name(raw: bytes, flags: int, extra: bytes) -> str:
@@ -218,8 +257,13 @@ def _find_eocd(buf: bytes) -> int:
     return fallback
 
 
-def read_archive(source) -> Archive:
-    """Download and parse the central directory. `source` must support ranges."""
+def read_archive(source, disk_offsets: list[int] | None = None) -> Archive:
+    """Download and parse the central directory. `source` must support ranges.
+
+    For an archive split into .z01, .z02, ... .zip parts, pass the concatenated
+    parts as `source` and each part's starting offset in `disk_offsets`: entry
+    positions in a split archive are given relative to the part they start in.
+    """
     size = source.size
     if not size:
         raise ZipFormatError("the server did not report the file's size")
@@ -236,6 +280,13 @@ def read_archive(source) -> Archive:
             return tail[start - tail_start : start - tail_start + length]
         return source.read_range(start, start + length)
 
+    def disk_start(disk: int) -> int:
+        if disk_offsets is None:
+            return 0
+        if disk >= len(disk_offsets):
+            raise ZipFormatError(f"the index refers to part {disk + 1}, but there are only {len(disk_offsets)}")
+        return disk_offsets[disk]
+
     pos = _find_eocd(tail)
     if pos < 0:
         raise ZipFormatError("not a zip archive (no end-of-central-directory record)")
@@ -246,15 +297,15 @@ def read_archive(source) -> Archive:
 
     locator = pos - _EOCD64_LOCATOR.size
     if locator >= 0 and tail[locator : locator + 4] == EOCD64_LOCATOR_SIG:
-        _, _, record_offset, disks = _EOCD64_LOCATOR.unpack_from(tail, locator)
-        if disks > 1:
-            raise ZipFormatError("multi-part (split/spanned) archives are not supported")
+        _, record_disk, record_offset, disks = _EOCD64_LOCATOR.unpack_from(tail, locator)
+        if disks > 1 and disk_offsets is None:
+            raise SpannedArchive(disks)
         # The zip64 record normally sits right before the locator; checking there
         # first also works when the archive has data prepended to it.
         record_start = tail_start + locator - _EOCD64.size
         record = read_at(record_start, _EOCD64.size) if record_start >= 0 else b""
         if record[:4] != EOCD64_SIG:
-            record_start = record_offset
+            record_start = disk_start(record_disk) + record_offset
             record = read_at(record_start, _EOCD64.size)
             if record[:4] != EOCD64_SIG:
                 raise ZipFormatError("corrupt zip64 end-of-central-directory record")
@@ -262,15 +313,21 @@ def read_archive(source) -> Archive:
         cd_end = record_start
         zip64 = True
 
-    if disk != 0 or cd_disk != 0:
-        raise ZipFormatError("multi-part (split/spanned) archives are not supported")
+    if disk_offsets is None:
+        if disk != 0 or cd_disk != 0:
+            raise SpannedArchive(disk + 1)
+        prefix = cd_end - cd_size - cd_offset
+        if prefix < 0:
+            raise ZipFormatError("the archive's index is inconsistent (truncated or corrupt file)")
+        cd_start = cd_offset + prefix
+    else:
+        if disk + 1 != len(disk_offsets):
+            raise ZipFormatError(f"the archive has {disk + 1} parts but {len(disk_offsets)} were found")
+        prefix = 0
+        cd_start = disk_start(cd_disk) + cd_offset
 
-    prefix = cd_end - cd_size - cd_offset
-    if prefix < 0:
-        raise ZipFormatError("the archive's index is inconsistent (truncated or corrupt file)")
-    cd_start = cd_offset + prefix
     cd = read_at(cd_start, cd_size)
-    entries = _parse_central(cd, prefix)
+    entries = _parse_central(cd, prefix, disk_start if disk_offsets is not None else None)
     if len(entries) < count and count != 0xFFFF:
         raise ZipFormatError(f"the index lists {len(entries)} entries but should have {count}")
 
@@ -283,7 +340,7 @@ def read_archive(source) -> Archive:
     return Archive(size, entries, cd_start, cd_size, digest, prefix, zip64, comment)
 
 
-def _parse_central(cd: bytes, prefix: int) -> list[Entry]:
+def _parse_central(cd: bytes, prefix: int, disk_start=None) -> list[Entry]:
     entries: list[Entry] = []
     i, n = 0, len(cd)
     while i < n:
@@ -292,7 +349,7 @@ def _parse_central(cd: bytes, prefix: int) -> list[Entry]:
         if n - i < _CENTRAL.size or cd[i : i + 4] != CENTRAL_SIG:
             raise ZipFormatError(f"corrupt central directory at entry {len(entries)}")
         (_, made_by, _, flags, method, mtime, mdate, crc, csize, usize,
-         name_len, extra_len, comment_len, _, _, ext_attr, offset) = _CENTRAL.unpack_from(cd, i)
+         name_len, extra_len, comment_len, disk, _, ext_attr, offset) = _CENTRAL.unpack_from(cd, i)
         j = i + _CENTRAL.size
         raw = cd[j : j + name_len]
         extra = cd[j + name_len : j + name_len + extra_len]
@@ -302,9 +359,15 @@ def _parse_central(cd: bytes, prefix: int) -> list[Entry]:
         utc = None
         for header_id, data in iter_extra(extra):
             if header_id == 0x0001:
-                usize, csize, offset = apply_zip64(data, usize, csize, offset)
+                usize, csize, offset, disk = apply_zip64(data, usize, csize, offset, disk)
             elif header_id == 0x5455 and len(data) >= 5 and data[0] & 1:
                 utc = struct.unpack_from("<l", data, 1)[0]  # extended timestamp, UTC
+        aes = None
+        info = aes_info(extra)
+        if info is not None and method == 99:
+            strength, version, method = info
+            aes = (strength, version)
+        base = disk_start(disk) if disk_start is not None else prefix
         entries.append(
             Entry(
                 index=len(entries),
@@ -314,12 +377,13 @@ def _parse_central(cd: bytes, prefix: int) -> list[Entry]:
                 crc=crc,
                 comp_size=csize,
                 size=usize,
-                header_offset=offset + prefix,
+                header_offset=offset + base,
                 dos_date=mdate,
                 dos_time=mtime,
                 external_attr=ext_attr,
                 made_by=made_by,
                 utc_mtime=utc,
+                aes=aes,
             )
         )
     return entries
@@ -374,11 +438,41 @@ class _ZipLzma:
         return self._d.unused_data if self._d is not None else b""
 
 
-def make_decompressor(method: int):
+class _Inflate64:
+    """The optional C package `inflate64`: much faster Deflate64, but it can't report unused_data."""
+
+    unused_data = b""
+
+    def __init__(self, inflater) -> None:
+        self._d = inflater
+
+    def decompress(self, data):
+        return self._d.inflate(bytes(data))
+
+    @property
+    def eof(self) -> bool:
+        return self._d.eof
+
+
+def make_decompressor(method: int, need_unused_data: bool = False):
+    """A decompressor with zlib's interface (decompress(), eof, unused_data).
+
+    need_unused_data: the caller doesn't know where the compressed data ends and
+    relies on the decompressor to report the bytes that come after it.
+    """
     if method == 0:
         return _Stored()
     if method == 8:
         return zlib.decompressobj(-15)
+    if method == 9:
+        if not need_unused_data:
+            try:
+                import inflate64  # type: ignore[import-not-found]
+            except ImportError:
+                pass
+            else:
+                return _Inflate64(inflate64.Inflater())
+        return DeflateDecompressor(deflate64=True)
     if method == 12:
         return bz2.BZ2Decompressor()
     if method == 14:
@@ -393,15 +487,15 @@ def make_decompressor(method: int):
 DECOMPRESS_ERRORS = (zlib.error, OSError, lzma.LZMAError, EOFError, ValueError)
 
 
-def inflate(entry: Entry, chunks: Iterable) -> Iterator:
+def inflate(entry: Entry, chunks: Iterable, *, check_crc: bool = True, crc: int = 0, total: int = 0) -> Iterator:
     """Decompress an entry's data, verifying its size and CRC-32 as it goes.
 
     Raises ZipFormatError at the end if anything doesn't match, so callers that
     write to a temporary file can throw it away instead of keeping bad data.
+
+    `crc` and `total` continue a stored entry that was partly written earlier.
     """
     decompressor = make_decompressor(entry.method)
-    crc = 0
-    total = 0
     for chunk in chunks:
         view = memoryview(chunk)
         for k in range(0, len(view), PIECE):
@@ -430,5 +524,6 @@ def inflate(entry: Entry, chunks: Iterable) -> Iterator:
             yield out
     if total != entry.size:
         raise ZipFormatError(f"expected {entry.size:,} bytes but got {total:,} (corrupt data)")
-    if crc != entry.crc:
-        raise ZipFormatError("CRC-32 check failed (the data is corrupt)")
+    if check_crc and crc != entry.crc:
+        hint = " or the password is wrong" if entry.encrypted else ""
+        raise ZipFormatError(f"CRC-32 check failed (the data is corrupt{hint})")
