@@ -81,3 +81,82 @@ def _fixed_tables():
         literal_lengths = [8] * 144 + [9] * 112 + [7] * 24 + [8] * 8
         _FIXED = (_build(literal_lengths), _build([5] * 32))
     return _FIXED
+
+
+class DeflateDecompressor:
+    HEADER, STORED, CODES, DONE = range(4)
+
+    def __init__(self, deflate64: bool = True) -> None:
+        self._deflate64 = deflate64
+        self._window = 65536 if deflate64 else 32768
+        self._in = b""  # input not yet consumed
+        self._pos = 0
+        self._bitbuf = 0  # bits taken from the input but not yet used, LSB first
+        self._bitcnt = 0
+        self._history = bytearray()  # output, trimmed to the last window's worth
+        self._state = self.HEADER
+        self._final = False
+        self._stored_left = 0
+        self._literals = self._distances = None
+        self.eof = False
+        self.unused_data = b""
+
+    # -- public ---------------------------------------------------------------------
+
+    def decompress(self, data) -> bytes:
+        if self.eof:
+            self.unused_data += bytes(data)
+            return b""
+        if self._pos:
+            self._in = self._in[self._pos :]
+            self._pos = 0
+        self._in += bytes(data)
+        history = self._history
+        start = len(history)
+        while not self.eof:
+            if self._state == self.HEADER:
+                progressed = self._block_header()
+            elif self._state == self.STORED:
+                progressed = self._stored_block()
+            else:
+                progressed = self._coded_block()
+            if not progressed:
+                break
+        out = bytes(history[start:])
+        if len(history) > 4 * self._window:
+            del history[: len(history) - self._window]
+        return out
+
+    # -- bit reading (block headers; the hot loop inlines its own) -------------------
+
+    def _need(self, n: int) -> None:
+        while self._bitcnt < n:
+            if self._pos >= len(self._in):
+                raise _NeedInput
+            self._bitbuf |= self._in[self._pos] << self._bitcnt
+            self._pos += 1
+            self._bitcnt += 8
+
+    def _bits(self, n: int) -> int:
+        self._need(n)
+        value = self._bitbuf & ((1 << n) - 1)
+        self._bitbuf >>= n
+        self._bitcnt -= n
+        return value
+
+    def _symbol(self, table: list[int], maxlen: int) -> int:
+        try:
+            self._need(maxlen)
+        except _NeedInput:
+            pass  # a short code may still be complete
+        entry = table[self._bitbuf & ((1 << maxlen) - 1)]
+        n = entry & 15
+        if n == 0 or n > self._bitcnt:
+            if self._bitcnt >= maxlen:
+                raise DeflateError("invalid Huffman code")
+            raise _NeedInput
+        self._bitbuf >>= n
+        self._bitcnt -= n
+        return entry >> 4
+
+    # -- blocks ---------------------------------------------------------------------
