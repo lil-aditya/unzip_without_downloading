@@ -160,3 +160,90 @@ class DeflateDecompressor:
         return entry >> 4
 
     # -- blocks ---------------------------------------------------------------------
+
+    def _block_header(self) -> bool:
+        saved = (self._pos, self._bitbuf, self._bitcnt)
+        try:
+            final = self._bits(1)
+            block_type = self._bits(2)
+            if block_type == 0:
+                drop = self._bitcnt & 7  # stored blocks start on a byte boundary
+                self._bitbuf >>= drop
+                self._bitcnt -= drop
+                length = self._bits(16)
+                if self._bits(16) != length ^ 0xFFFF:
+                    raise DeflateError("corrupt stored block length")
+                self._stored_left = length
+                state = self.STORED
+            elif block_type == 1:
+                self._literals, self._distances = _fixed_tables()
+                state = self.CODES
+            elif block_type == 2:
+                self._literals, self._distances = self._dynamic_tables()
+                state = self.CODES
+            else:
+                raise DeflateError("invalid block type")
+        except _NeedInput:
+            self._pos, self._bitbuf, self._bitcnt = saved
+            return False
+        self._final = bool(final)
+        self._state = state
+        return True
+
+    def _dynamic_tables(self):
+        literal_count = self._bits(5) + 257
+        distance_count = self._bits(5) + 1
+        code_length_count = self._bits(4) + 4
+        code_lengths = [0] * 19
+        for i in range(code_length_count):
+            code_lengths[_CODE_LENGTH_ORDER[i]] = self._bits(3)
+        table, maxlen = _build(code_lengths)
+        lengths: list[int] = []
+        total = literal_count + distance_count
+        while len(lengths) < total:
+            symbol = self._symbol(table, maxlen)
+            if symbol < 16:
+                lengths.append(symbol)
+            elif symbol == 16:
+                if not lengths:
+                    raise DeflateError("length repeat with nothing to repeat")
+                lengths += [lengths[-1]] * (3 + self._bits(2))
+            elif symbol == 17:
+                lengths += [0] * (3 + self._bits(3))
+            else:
+                lengths += [0] * (11 + self._bits(7))
+        if len(lengths) > total:
+            raise DeflateError("too many code lengths")
+        if lengths[256] == 0:
+            raise DeflateError("missing end-of-block code")
+        return _build(lengths[:literal_count]), _build(lengths[literal_count:])
+
+    def _stored_block(self) -> bool:
+        history = self._history
+        left = self._stored_left
+        while left and self._bitcnt >= 8:  # whole bytes already pulled into the bit buffer
+            history.append(self._bitbuf & 0xFF)
+            self._bitbuf >>= 8
+            self._bitcnt -= 8
+            left -= 1
+        if left:
+            take = min(left, len(self._in) - self._pos)
+            history += self._in[self._pos : self._pos + take]
+            self._pos += take
+            left -= take
+        self._stored_left = left
+        if left:
+            return False
+        self._end_block()
+        return True
+
+    def _end_block(self) -> None:
+        if not self._final:
+            self._state = self.HEADER
+            return
+        self._state = self.DONE
+        self.eof = True
+        drop = self._bitcnt & 7
+        whole = self._bitbuf >> drop
+        self.unused_data = whole.to_bytes((self._bitcnt - drop) // 8, "little") + bytes(self._in[self._pos :])
+        self._in, self._pos, self._bitbuf, self._bitcnt = b"", 0, 0, 0
