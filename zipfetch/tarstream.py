@@ -231,3 +231,65 @@ def _extract_tar(source, opts: Options, progress: Progress, chunks) -> Result:
     if result.ok:
         journal.discard()
     return result
+
+
+def _decompress_all(kind: str, chunks):
+    """Decompress a whole stream, including several compressed streams back to back."""
+    decompressor = _decompressor(kind)
+    fed = False
+    for chunk in chunks:
+        view = memoryview(chunk)
+        for k in range(0, len(view), PIECE):
+            data = bytes(view[k : k + PIECE])
+            while data:
+                if decompressor.eof:
+                    if kind == "gzip":
+                        data = data.lstrip(b"\x00")  # gzip files may be padded with zeros
+                        if not data:
+                            break
+                    decompressor = _decompressor(kind)
+                try:
+                    out = decompressor.decompress(data)
+                except (zlib.error, OSError, lzma.LZMAError, EOFError, ValueError) as exc:
+                    raise ZipFormatError(f"the compressed data is corrupt ({exc})") from exc
+                fed = True
+                if out:
+                    yield out
+                data = decompressor.unused_data if decompressor.eof else b""
+    if not fed or not decompressor.eof:
+        raise ZipFormatError("the download ended before the compressed data did")
+
+
+def _extract_single(source, opts: Options, progress: Progress, kind: str, chunks) -> Result:
+    out_dir = os.path.abspath(opts.out_dir)
+    path = os.path.join(out_dir, single_file_name(source.name))
+    result = Result(mode="single", out_dir=out_dir, archive_size=source.size, total_files=1)
+    progress.info(f"zipfetch  {source.name or 'download'}  ({kind}-compressed file)")
+    progress.info(f"  writing    {path}")
+    if opts.dry_run:
+        return result
+    if opts.skip_existing and os.path.exists(long_path(path)):
+        result.already_done, result.total_files = 1, 0
+        return result
+    progress.info()
+    progress.start(source.size, 1)
+    try:
+        result.bytes_written = atomic_write(path, "single", _decompress_all(kind, chunks))
+        result.files_written = 1
+        progress.file_done()
+    except KeyboardInterrupt:
+        result.interrupted = True
+    except (SourceError, DiskFull) as exc:
+        result.fatal = str(exc)
+    except ZipFormatError as exc:
+        result.fatal = str(exc)
+    except OSError as exc:  # decompression errors arrive as ZipFormatError, so this is the disk
+        if is_disk_full(exc):
+            result.fatal = "the disk is full. Free some space and run the same command again"
+        else:
+            result.fatal = f"could not write {path}: {exc.strerror or exc}"
+    finally:
+        progress.finish()
+    result.bytes_downloaded = progress.net
+    result.seconds = progress.elapsed()
+    return result
