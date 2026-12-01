@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zipfetch"
-version = "0.1.0"
-description = "Extract zip archives straight from a URL: no double disk space, selective, resumable, parallel."
+version = "0.2.0"
+description = "Extract zip and tar archives straight from a URL: no double disk space, selective, resumable, parallel."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
-keywords = ["zip", "download", "extract", "http", "range", "disk-space", "resume"]
+keywords = ["zip", "tar", "download", "extract", "http", "range", "disk-space", "resume", "deflate64", "aes"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Environment :: Console",
@@ -17,6 +17,10 @@ classifiers = [
     "Topic :: System :: Archiving :: Compression",
     "Topic :: Internet :: WWW/HTTP",
 ]
+
+[project.optional-dependencies]
+# Faster Deflate64 and AES. Everything works without them.
+fast = ["inflate64", "cryptography"]
 
 [project.scripts]
 zipfetch = "zipfetch.cli:main"
