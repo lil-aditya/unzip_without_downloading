@@ -18,6 +18,7 @@ class Behavior:
         self.drop_after: int | None = None  # cut responses longer than this many bytes...
         self.drops_left = 0  # ...this many times
         self.fail_after: int | None = None  # after this many requests, answer 503 to everything
+        self.content_type: str | None = None  # e.g. text/html, to imitate a web page
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -72,6 +73,8 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(data)}")
         if behavior.content_length:
             self.send_header("Content-Length", str(len(body)))
+        if behavior.content_type:
+            self.send_header("Content-Type", behavior.content_type)
         self.send_header("Accept-Ranges", "bytes" if behavior.ranges else "none")
         self.end_headers()
 
